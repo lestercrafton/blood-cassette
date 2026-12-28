@@ -1,0 +1,12 @@
+namespace neg
+
+pub fn double_consume(c: core.Cassette) {
+    let (permit, slots) = core.open_replay(c)
+    std.Vec.drain_with(move slots) { move slot =>
+        core.abort_slot(mut permit, move slot)
+        core.abort_slot(mut permit, move slot)
+    }
+    let diffs: Vec<core.DiffEntry> = Vec.new()
+    let classes: Vec<str> = Vec.new()
+    let _ = core.finish_replay(move permit, 0u64, move diffs, move classes)
+}

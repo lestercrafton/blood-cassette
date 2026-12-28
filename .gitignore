@@ -1,0 +1,18 @@
+# Blood build/store artifacts
+.blood/
+*.wasm
+*.profdata
+cli/blood-cassette
+core/blood-cassette
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# OS / Editor
+.DS_Store
+*.swp
+*.swo
+*~

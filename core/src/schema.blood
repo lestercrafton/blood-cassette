@@ -1,0 +1,161 @@
+namespace core
+
+pub const SCHEMA_VERSION: str = "blood-cassette/v1"
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FaultKind {
+    Clean,
+    LostAck,
+    Timeout { timeout_ms: u64 },
+    RateLimit429 { retry_after_ms: u64 },
+    MalformedJson { truncate_at: u64 },
+    DuplicateResponse { count: u64 },
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ToolStep {
+    pub step: u64,
+    pub call_id: str,
+    pub tool: str,
+    pub args_json: str,
+    pub response_json: str,
+    pub expected_status: str,
+    pub fault: FaultKind,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RecordInput {
+    pub cassette_id: str,
+    pub seed: u64,
+    pub steps: Vec<ToolStep>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Cassette {
+    pub version: str,
+    pub cassette_id: str,
+    pub seed: u64,
+    pub steps: Vec<ToolStep>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ObservedStep {
+    pub step: u64,
+    pub call_id: str,
+    pub tool: str,
+    pub args_json: str,
+    pub response_json: str,
+    pub status: str,
+    pub http_status: u64,
+    pub latency_ms: u64,
+    pub ack_received: bool,
+    pub response_count: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ObservedTrace {
+    pub cassette_id: str,
+    pub steps: Vec<ObservedStep>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TracePairInput {
+    pub cassette: Cassette,
+    pub observed: ObservedTrace,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FuzzInput {
+    pub cassette: Cassette,
+    pub seed: u64,
+    pub rounds: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SessionRequest {
+    pub op: str,
+    pub cassette_id: Option<str>,
+    pub seed: Option<u64>,
+    pub steps: Option<Vec<ToolStep>>,
+    pub cassette: Option<Cassette>,
+    pub observed: Option<ObservedTrace>,
+    pub rounds: Option<u64>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DiffEntry {
+    pub step: u64,
+    pub kind: str,
+    pub detail: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DiffReport {
+    pub identical: bool,
+    pub diffs: Vec<DiffEntry>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Receipt {
+    pub version: str,
+    pub cassette_id: str,
+    pub verdict: str,
+    pub expected_steps: u64,
+    pub consumed_steps: u64,
+    pub faults_detected: u64,
+    pub fault_classes: Vec<str>,
+    pub diffs: Vec<DiffEntry>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GateReport {
+    pub version: str,
+    pub cassette_id: str,
+    pub passed: bool,
+    pub verdict: str,
+    pub expected_steps: u64,
+    pub consumed_steps: u64,
+    pub faults_detected: u64,
+    pub fault_classes: Vec<str>,
+    pub diffs: Vec<DiffEntry>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FuzzReport {
+    pub version: str,
+    pub cassette_id: str,
+    pub passed: bool,
+    pub total_rounds: u64,
+    pub faults_injected: u64,
+    pub faults_caught: u64,
+    pub clean_false_rejects: u64,
+    pub seed: u64,
+}
+
+@derive(Eq, Show)
+pub enum CassetteError {
+    InvalidJson { detail: str, offset: u64 },
+    UnsupportedVersion { got: str },
+    ValidationFailed { detail: str },
+    Overflow { detail: str },
+}
+
+pub fn CassetteError.message(e: CassetteError) -> str {
+    match e {
+        .InvalidJson { detail, offset } => "invalid JSON at byte ${offset}: ${detail}",
+        .UnsupportedVersion { got } => "unsupported cassette version: ${got}",
+        .ValidationFailed { detail } => "validation failed: ${detail}",
+        .Overflow { detail } => "integer overflow: ${detail}",
+    }
+}
+
+pub fn fault_kind_label(kind: FaultKind) -> str {
+    match kind {
+        .Clean => "clean",
+        .LostAck => "lost_ack",
+        .Timeout { .. } => "timeout",
+        .RateLimit429 { .. } => "rate_limit_429",
+        .MalformedJson { .. } => "malformed_json",
+        .DuplicateResponse { .. } => "duplicate_response",
+    }
+}

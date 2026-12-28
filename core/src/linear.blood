@@ -1,0 +1,315 @@
+namespace core
+
+pub linear struct CassetteSlot {
+    priv step_index: u64,
+    priv call_id: str,
+    priv tool: str,
+    priv args_canon: str,
+    priv response_canon: str,
+    priv args_valid: bool,
+    priv resp_valid: bool,
+    priv expected_fault: FaultKind,
+}
+
+pub linear struct ReplayPermit {
+    priv cassette_id: str,
+    priv total_steps: u64,
+    priv consumed_steps: u64,
+    priv faults_caught: u64,
+}
+
+pub fn CassetteSlot.index(s: CassetteSlot) -> u64 {
+    s.step_index
+}
+
+pub fn CassetteSlot.tool_name(s: CassetteSlot) -> str {
+    s.tool.clone()
+}
+
+pub fn ReplayPermit.consumed(p: ReplayPermit) -> u64 {
+    p.consumed_steps
+}
+
+pub fn ReplayPermit.total(p: ReplayPermit) -> u64 {
+    p.total_steps
+}
+
+pub fn ReplayPermit.faults(p: ReplayPermit) -> u64 {
+    p.faults_caught
+}
+
+priv fn canonicalize_into_or_keep(raw: str, mut scratch: std.bytes.Bytes) -> (str, bool) {
+    let bytes = std.bytes.of_str(raw)
+    try {
+        canonicalize_json_into(bytes.view_of(), mut scratch)?
+        let s = try {
+            scratch.to_str()?
+        } catch {
+            std.Malformed { .. } => {
+                return (raw.clone(), false)
+            }
+        }
+        (move s, true)
+    } catch {
+        CassetteError.InvalidJson { .. }
+        | CassetteError.UnsupportedVersion { .. }
+        | CassetteError.ValidationFailed { .. }
+        | CassetteError.Overflow { .. } => (raw.clone(), false),
+    }
+}
+
+pub fn open_replay_with_scratch(c: Cassette, mut scratch: std.bytes.Bytes) -> (ReplayPermit, Vec<CassetteSlot>) {
+    let slots: Vec<CassetteSlot> = std.Vec.new_linear()
+    let total = c.steps.len()
+    for i in 0u64..total {
+        let s = c.steps[i]
+        let (args_canon, args_ok) = canonicalize_into_or_keep(s.args_json, mut scratch)
+        let (resp_canon, resp_ok) = canonicalize_into_or_keep(s.response_json, mut scratch)
+        let slot = CassetteSlot {
+            step_index: s.step,
+            call_id: s.call_id.clone(),
+            tool: s.tool.clone(),
+            args_canon: move args_canon,
+            response_canon: move resp_canon,
+            args_valid: args_ok,
+            resp_valid: resp_ok,
+            expected_fault: s.fault,
+        }
+        std.Vec.push_linear(mut slots, move slot)
+    }
+    let permit = ReplayPermit {
+        cassette_id: c.cassette_id.clone(),
+        total_steps: total,
+        consumed_steps: 0u64,
+        faults_caught: 0u64,
+    }
+    (move permit, move slots)
+}
+
+pub fn open_replay(c: Cassette) -> (ReplayPermit, Vec<CassetteSlot>) {
+    let scratch = std.bytes.Bytes.with_capacity(256u64)
+    open_replay_with_scratch(c, mut scratch)
+}
+
+pub fn consume_slot_with_scratch(
+    mut permit: ReplayPermit,
+    move slot: CassetteSlot,
+    actual: ObservedStep,
+    seen_call_ids: Vec<str>,
+    mut scratch: std.bytes.Bytes,
+) -> (Option<DiffEntry>, Option<str>) {
+    let CassetteSlot {
+        step_index,
+        call_id: expected_call_id,
+        tool,
+        args_canon,
+        response_canon,
+        args_valid,
+        resp_valid,
+        expected_fault,
+    } = move slot
+    permit.consumed_steps = permit.consumed_steps.saturating_add(1u64)
+
+    if !actual.ack_received || actual.status == "lost_ack" {
+        permit.faults_caught = permit.faults_caught.saturating_add(1u64)
+        let d = DiffEntry {
+            step: step_index,
+            kind: "fault_detected",
+            detail: "detected lost_ack on step ${step_index} (${tool})",
+        }
+        return (.Some(move d), .Some("lost_ack"))
+    }
+    let timeout_threshold = match expected_fault {
+        .Timeout { timeout_ms } => timeout_ms,
+        _ => DEFAULT_TIMEOUT_MS,
+    }
+    if actual.status == "timeout"
+        || actual.http_status == 504u64
+        || actual.latency_ms > timeout_threshold
+        || actual.latency_ms > DEFAULT_TIMEOUT_MS
+    {
+        permit.faults_caught = permit.faults_caught.saturating_add(1u64)
+        let d = DiffEntry {
+            step: step_index,
+            kind: "fault_detected",
+            detail: "detected timeout on step ${step_index} (${tool})",
+        }
+        return (.Some(move d), .Some("timeout"))
+    }
+    if actual.http_status == 429u64 || actual.status == "rate_limit_429" {
+        permit.faults_caught = permit.faults_caught.saturating_add(1u64)
+        let d = DiffEntry {
+            step: step_index,
+            kind: "fault_detected",
+            detail: "detected rate_limit_429 on step ${step_index} (${tool})",
+        }
+        return (.Some(move d), .Some("rate_limit_429"))
+    }
+    if actual.status == "malformed_json" {
+        permit.faults_caught = permit.faults_caught.saturating_add(1u64)
+        let d = DiffEntry {
+            step: step_index,
+            kind: "fault_detected",
+            detail: "detected malformed_json on step ${step_index} (${tool})",
+        }
+        return (.Some(move d), .Some("malformed_json"))
+    }
+
+    // Single-pass response validation + canonicalization (fast path when already canonical)
+    let resp_matches: bool = if resp_valid && actual.response_json == response_canon {
+        true
+    } else {
+        let resp_bytes = std.bytes.of_str(actual.response_json)
+        let resp_ok = try {
+            canonicalize_json_into(resp_bytes.view_of(), mut scratch)?
+            true
+        } catch {
+            CassetteError.InvalidJson { .. }
+            | CassetteError.UnsupportedVersion { .. }
+            | CassetteError.ValidationFailed { .. }
+            | CassetteError.Overflow { .. } => false,
+        }
+        if !resp_ok {
+            permit.faults_caught = permit.faults_caught.saturating_add(1u64)
+            let d = DiffEntry {
+                step: step_index,
+                kind: "fault_detected",
+                detail: "detected malformed_json on step ${step_index} (${tool})",
+            }
+            return (.Some(move d), .Some("malformed_json"))
+        }
+        let expected_resp_bytes = std.bytes.of_str(response_canon)
+        std.bytes.eq(scratch.view_of(), expected_resp_bytes.view_of())
+    }
+
+    if actual.response_count > 1u64
+        || actual.status == "duplicate_response"
+        || seen_call_ids.contains(actual.call_id)
+    {
+        permit.faults_caught = permit.faults_caught.saturating_add(1u64)
+        let d = DiffEntry {
+            step: step_index,
+            kind: "duplicate_response",
+            detail: "detected duplicate_response on step ${step_index} (${tool})",
+        }
+        return (.Some(move d), .Some("duplicate_response"))
+    }
+
+    if actual.step != step_index {
+        let d = DiffEntry {
+            step: step_index,
+            kind: "order_mismatch",
+            detail: "expected step ${step_index}, got ${actual.step}",
+        }
+        return (.Some(move d), .None)
+    }
+
+    if actual.call_id != expected_call_id {
+        let d = DiffEntry {
+            step: step_index,
+            kind: "order_mismatch",
+            detail: "expected call_id ${expected_call_id}, got ${actual.call_id}",
+        }
+        return (.Some(move d), .None)
+    }
+
+    if actual.tool != tool {
+        let d = DiffEntry {
+            step: step_index,
+            kind: "tool_mismatch",
+            detail: "expected tool ${tool}, got ${actual.tool}",
+        }
+        return (.Some(move d), .None)
+    }
+
+    let args_matches: bool = if args_valid && actual.args_json == args_canon {
+        true
+    } else {
+        let (actual_args_canon, _) = canonicalize_into_or_keep(actual.args_json, mut scratch)
+        actual_args_canon == args_canon
+    }
+    if !args_matches {
+        let d = DiffEntry {
+            step: step_index,
+            kind: "args_mismatch",
+            detail: "arguments mismatch at step ${step_index} (${tool})",
+        }
+        return (.Some(move d), .None)
+    }
+
+    if !resp_matches {
+        let d = DiffEntry {
+            step: step_index,
+            kind: "response_mismatch",
+            detail: "response mismatch at step ${step_index} (${tool})",
+        }
+        return (.Some(move d), .None)
+    }
+
+    if actual.status != "ok" {
+        let status_copy = actual.status.clone()
+        let d = DiffEntry {
+            step: step_index,
+            kind: "fault_detected",
+            detail: "unexpected observed status ${actual.status} at step ${step_index}",
+        }
+        return (.Some(move d), .Some(move status_copy))
+    }
+
+    (.None, .None)
+}
+
+pub fn consume_slot(
+    mut permit: ReplayPermit,
+    move slot: CassetteSlot,
+    actual: ObservedStep,
+    seen_call_ids: Vec<str>,
+) -> (Option<DiffEntry>, Option<str>) {
+    let scratch = std.bytes.Bytes.with_capacity(256u64)
+    consume_slot_with_scratch(mut permit, move slot, actual, seen_call_ids, mut scratch)
+}
+
+pub fn abort_slot(mut permit: ReplayPermit, move slot: CassetteSlot) {
+    let CassetteSlot {
+        step_index: _,
+        call_id: _,
+        tool: _,
+        args_canon: _,
+        response_canon: _,
+        args_valid: _,
+        resp_valid: _,
+        expected_fault: _,
+    } = move slot
+    let _ = permit.total_steps
+}
+
+pub fn finish_replay(
+    move permit: ReplayPermit,
+    extra_steps: u64,
+    move diffs: Vec<DiffEntry>,
+    move fault_classes: Vec<str>,
+) -> Receipt {
+    let ReplayPermit {
+        cassette_id,
+        total_steps,
+        consumed_steps,
+        faults_caught,
+    } = move permit
+    let verdict = if faults_caught > 0u64 || !fault_classes.is_empty() {
+        "FAULT"
+    } else if !diffs.is_empty() || consumed_steps != total_steps || extra_steps > 0u64 {
+        "FAIL"
+    } else {
+        "PASS"
+    }
+    Receipt {
+        version: SCHEMA_VERSION,
+        cassette_id: move cassette_id,
+        verdict: verdict,
+        expected_steps: total_steps,
+        consumed_steps: consumed_steps,
+        faults_detected: faults_caught,
+        fault_classes: move fault_classes,
+        diffs: move diffs,
+    }
+}

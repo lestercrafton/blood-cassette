@@ -1,0 +1,5 @@
+namespace neg
+
+pub fn unhandled_decode(raw: [u8]) -> core.Cassette {
+    core.record_cassette(raw)
+}

@@ -1,0 +1,11 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.lestercrafton/blood-cassette",
+  "title": "Blood Cassette",
+  "description": "Deterministic AI agent eval, cassette replay, and 5-class fault-injection MCP server in Blood.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/lestercrafton/blood-cassette",
+    "source": "github"
+  }
+}

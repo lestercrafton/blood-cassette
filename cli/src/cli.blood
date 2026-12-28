@@ -1,0 +1,484 @@
+namespace cli
+
+pub const MAX_INPUT_BYTES: u64 = 1048576u64
+
+@derive(std.Json)
+priv struct SessionErrorResponse {
+    pub ok: bool,
+    pub exit_code: u8,
+    pub error: str,
+}
+
+@derive(std.Json)
+priv struct SessionCassetteResponse {
+    pub ok: bool,
+    pub exit_code: u8,
+    pub result: core.Cassette,
+}
+
+@derive(std.Json)
+priv struct SessionReceiptResponse {
+    pub ok: bool,
+    pub exit_code: u8,
+    pub result: core.Receipt,
+}
+
+@derive(std.Json)
+priv struct SessionDiffResponse {
+    pub ok: bool,
+    pub exit_code: u8,
+    pub result: core.DiffReport,
+}
+
+@derive(std.Json)
+priv struct SessionGateResponse {
+    pub ok: bool,
+    pub exit_code: u8,
+    pub result: core.GateReport,
+}
+
+@derive(std.Json)
+priv struct SessionFuzzResponse {
+    pub ok: bool,
+    pub exit_code: u8,
+    pub result: core.FuzzReport,
+}
+
+priv fn write_json_line(line: str, mut out_buf: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    out_buf.clear()
+    out_buf.push_str(line)
+    out_buf.push_byte(10u8)
+    try {
+        std.sys.Stdio.write_out(out_buf.view_of())?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-cassette write error: $e")
+            false
+        }
+    }
+}
+
+priv fn emit_error_json(msg: str, mut out_buf: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    let payload = std.json.encode(SessionErrorResponse {
+        ok: false,
+        exit_code: 2u8,
+        error: msg.clone(),
+    })
+    let _ = write_json_line(payload, mut out_buf)
+    2u8
+}
+
+priv enum ReadInputOutcome {
+    Ready { bytes: std.bytes.Bytes },
+    Failed { detail: str },
+}
+
+priv fn read_all_stdin_bounded() -> ReadInputOutcome needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(8192u64)
+    loop {
+        if buf.len() > MAX_INPUT_BYTES {
+            return ReadInputOutcome.Failed {
+                detail: "input exceeds ${MAX_INPUT_BYTES} byte limit",
+            }
+        }
+        let read_res = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            e => {
+                return ReadInputOutcome.Failed {
+                    detail: "stdin read failed: $e",
+                }
+            }
+        }
+        if buf.len() > MAX_INPUT_BYTES {
+            return ReadInputOutcome.Failed {
+                detail: "input exceeds ${MAX_INPUT_BYTES} byte limit",
+            }
+        }
+        if read_res == 0u64 {
+            break
+        }
+    }
+    ReadInputOutcome.Ready { bytes: move buf }
+}
+
+priv fn dispatch_session_request(
+    req: core.SessionRequest,
+    wrap_envelope: bool,
+    mut out_buf: std.bytes.Bytes,
+) -> u8 needs { std.sys.Stdio } {
+    let op = req.op
+    if op == "record" {
+        let cid = match req.cassette_id {
+            .Some(v) => v,
+            .None => {
+                return emit_error_json("missing required field: cassette_id", mut out_buf)
+            },
+        }
+        let seed_val = match req.seed {
+            .Some(v) => v,
+            .None => {
+                return emit_error_json("missing required field: seed", mut out_buf)
+            },
+        }
+        let steps_val = match req.steps {
+            .Some(v) => v,
+            .None => {
+                return emit_error_json("missing required field: steps", mut out_buf)
+            },
+        }
+        let cas = try {
+            core.record_steps(cid, seed_val, steps_val)?
+        } catch {
+            e => {
+                return emit_error_json(core.CassetteError.message(e), mut out_buf)
+            }
+        }
+        let out_str = if wrap_envelope {
+            std.json.encode(SessionCassetteResponse {
+                ok: true,
+                exit_code: 0u8,
+                result: move cas,
+            })
+        } else {
+            std.json.encode(cas)
+        }
+        if write_json_line(out_str, mut out_buf) { 0u8 } else { 2u8 }
+    } else if op == "replay" {
+        let cas = match req.cassette {
+            .Some(v) => v,
+            .None => {
+                return emit_error_json("missing required field: cassette", mut out_buf)
+            },
+        }
+        let obs = match req.observed {
+            .Some(v) => v,
+            .None => {
+                return emit_error_json("missing required field: observed", mut out_buf)
+            },
+        }
+        let rec = core.replay_trace(cas, obs)
+        let code: u8 = if rec.verdict == "PASS" { 0u8 } else { 1u8 }
+        let out_str = if wrap_envelope {
+            std.json.encode(SessionReceiptResponse {
+                ok: code == 0u8,
+                exit_code: code,
+                result: move rec,
+            })
+        } else {
+            std.json.encode(rec)
+        }
+        if write_json_line(out_str, mut out_buf) { code } else { 2u8 }
+    } else if op == "diff" {
+        let cas = match req.cassette {
+            .Some(v) => v,
+            .None => {
+                return emit_error_json("missing required field: cassette", mut out_buf)
+            },
+        }
+        let obs = match req.observed {
+            .Some(v) => v,
+            .None => {
+                return emit_error_json("missing required field: observed", mut out_buf)
+            },
+        }
+        let rep = core.diff_report(cas, obs)
+        let code: u8 = if rep.identical { 0u8 } else { 1u8 }
+        let out_str = if wrap_envelope {
+            std.json.encode(SessionDiffResponse {
+                ok: code == 0u8,
+                exit_code: code,
+                result: move rep,
+            })
+        } else {
+            std.json.encode(rep)
+        }
+        if write_json_line(out_str, mut out_buf) { code } else { 2u8 }
+    } else if op == "gate" {
+        let cas = match req.cassette {
+            .Some(v) => v,
+            .None => {
+                return emit_error_json("missing required field: cassette", mut out_buf)
+            },
+        }
+        let obs = match req.observed {
+            .Some(v) => v,
+            .None => {
+                return emit_error_json("missing required field: observed", mut out_buf)
+            },
+        }
+        let rep = core.gate_trace(cas, obs)
+        let code: u8 = if rep.passed { 0u8 } else { 1u8 }
+        let out_str = if wrap_envelope {
+            std.json.encode(SessionGateResponse {
+                ok: code == 0u8,
+                exit_code: code,
+                result: move rep,
+            })
+        } else {
+            std.json.encode(rep)
+        }
+        if write_json_line(out_str, mut out_buf) { code } else { 2u8 }
+    } else if op == "fuzz" {
+        let cas = match req.cassette {
+            .Some(v) => v,
+            .None => {
+                return emit_error_json("missing required field: cassette", mut out_buf)
+            },
+        }
+        let seed_val = match req.seed {
+            .Some(v) => v,
+            .None => {
+                return emit_error_json("missing required field: seed", mut out_buf)
+            },
+        }
+        let rounds_val = match req.rounds {
+            .Some(v) => v,
+            .None => {
+                return emit_error_json("missing required field: rounds", mut out_buf)
+            },
+        }
+        let rep = core.fuzz_cassette(cas, seed_val, rounds_val)
+        let code: u8 = if rep.passed { 0u8 } else { 1u8 }
+        let out_str = if wrap_envelope {
+            std.json.encode(SessionFuzzResponse {
+                ok: code == 0u8,
+                exit_code: code,
+                result: move rep,
+            })
+        } else {
+            std.json.encode(rep)
+        }
+        if write_json_line(out_str, mut out_buf) { code } else { 2u8 }
+    } else {
+        emit_error_json("unknown op: $op", mut out_buf)
+    }
+}
+
+priv fn process_session_line(line: [u8], mut out_buf: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    let req = try {
+        core.validate_and_decode_session_request(line)?
+    } catch {
+        e => {
+            let err_json = std.json.encode(SessionErrorResponse {
+                ok: false,
+                exit_code: 2u8,
+                error: core.CassetteError.message(e),
+            })
+            return write_json_line(err_json, mut out_buf)
+        }
+    }
+    let _ = dispatch_session_request(req, true, mut out_buf)
+    true
+}
+
+priv fn run_session_loop(mut out_buf: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let read_pos: u64 = 0u64
+    let scan_pos: u64 = 0u64
+    let oversized: bool = false
+    let eof: bool = false
+
+    loop {
+        let cur_len = buf.len()
+        let hit = std.bytes.find_byte(buf.view_of(), scan_pos, cur_len, 10u8)
+        if hit < cur_len {
+            let line_len = hit - read_pos
+            let trimmed_end = if line_len > 0u64 && buf.byte(hit - 1u64) == 13u8 {
+                hit - 1u64
+            } else {
+                hit
+            }
+            if oversized || line_len > MAX_INPUT_BYTES {
+                let err_json = std.json.encode(SessionErrorResponse {
+                    ok: false,
+                    exit_code: 2u8,
+                    error: "session line exceeds ${MAX_INPUT_BYTES} byte limit",
+                })
+                if !write_json_line(err_json, mut out_buf) {
+                    return 2u8
+                }
+            } else {
+                let wrote_ok = {
+                    let line_view = buf.view_range(read_pos, trimmed_end)
+                    process_session_line(line_view, mut out_buf)
+                }
+                if !wrote_ok {
+                    return 2u8
+                }
+            }
+            read_pos = hit + 1u64
+            scan_pos = read_pos
+            oversized = false
+            if read_pos == cur_len {
+                buf.clear()
+                read_pos = 0u64
+                scan_pos = 0u64
+            } else if read_pos >= 32768u64 {
+                buf.consume(read_pos)
+                read_pos = 0u64
+                scan_pos = 0u64
+            }
+        } else {
+            let unconsumed = cur_len - read_pos
+            if unconsumed > MAX_INPUT_BYTES {
+                oversized = true
+                buf.clear()
+                read_pos = 0u64
+                scan_pos = 0u64
+            } else {
+                scan_pos = cur_len
+            }
+            if eof {
+                if oversized {
+                    let err_json = std.json.encode(SessionErrorResponse {
+                        ok: false,
+                        exit_code: 2u8,
+                        error: "session line exceeds ${MAX_INPUT_BYTES} byte limit",
+                    })
+                    if !write_json_line(err_json, mut out_buf) {
+                        return 2u8
+                    }
+                } else if buf.len() > read_pos {
+                    let end_idx = buf.len()
+                    let trimmed_end = if end_idx > read_pos && buf.byte(end_idx - 1u64) == 13u8 {
+                        end_idx - 1u64
+                    } else {
+                        end_idx
+                    }
+                    let wrote_ok = {
+                        let line_view = buf.view_range(read_pos, trimmed_end)
+                        process_session_line(line_view, mut out_buf)
+                    }
+                    buf.clear()
+                    if !wrote_ok {
+                        return 2u8
+                    }
+                }
+                break
+            }
+            let n_read = try {
+                std.sys.Stdio.read_in(mut buf)?
+            } catch {
+                e => {
+                    let _ = emit_error_json("stdin read failed: $e", mut out_buf)
+                    return 2u8
+                }
+            }
+            if n_read == 0u64 {
+                eof = true
+            }
+        }
+    }
+    0u8
+}
+
+priv fn run_one_shot_bytes(subcmd: str, raw: [u8], mut out_buf: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    if subcmd == "record" {
+        let cas = try {
+            core.record_cassette(raw)?
+        } catch {
+            e => {
+                return emit_error_json(core.CassetteError.message(e), mut out_buf)
+            }
+        }
+        let ok = write_json_line(std.json.encode(cas), mut out_buf)
+        if ok { 0u8 } else { 2u8 }
+    } else if subcmd == "replay" {
+        let pair = try {
+            core.validate_and_decode_trace_pair(raw)?
+        } catch {
+            e => {
+                return emit_error_json(core.CassetteError.message(e), mut out_buf)
+            }
+        }
+        let rec = core.replay_trace(pair.cassette, pair.observed)
+        let code: u8 = if rec.verdict == "PASS" { 0u8 } else { 1u8 }
+        let ok = write_json_line(std.json.encode(rec), mut out_buf)
+        if ok { code } else { 2u8 }
+    } else if subcmd == "diff" {
+        let pair = try {
+            core.validate_and_decode_trace_pair(raw)?
+        } catch {
+            e => {
+                return emit_error_json(core.CassetteError.message(e), mut out_buf)
+            }
+        }
+        let rep = core.diff_report(pair.cassette, pair.observed)
+        let code: u8 = if rep.identical { 0u8 } else { 1u8 }
+        let ok = write_json_line(std.json.encode(rep), mut out_buf)
+        if ok { code } else { 2u8 }
+    } else if subcmd == "gate" {
+        let pair = try {
+            core.validate_and_decode_trace_pair(raw)?
+        } catch {
+            e => {
+                return emit_error_json(core.CassetteError.message(e), mut out_buf)
+            }
+        }
+        let rep = core.gate_trace(pair.cassette, pair.observed)
+        let code: u8 = if rep.passed { 0u8 } else { 1u8 }
+        let ok = write_json_line(std.json.encode(rep), mut out_buf)
+        if ok { code } else { 2u8 }
+    } else if subcmd == "fuzz" {
+        let inp = try {
+            core.validate_and_decode_fuzz_input(raw)?
+        } catch {
+            e => {
+                return emit_error_json(core.CassetteError.message(e), mut out_buf)
+            }
+        }
+        let rep = core.fuzz_cassette(inp.cassette, inp.seed, inp.rounds)
+        let code: u8 = if rep.passed { 0u8 } else { 1u8 }
+        let ok = write_json_line(std.json.encode(rep), mut out_buf)
+        if ok { code } else { 2u8 }
+    } else {
+        emit_error_json("unknown subcommand: $subcmd", mut out_buf)
+    }
+}
+
+pub fn run_cli() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let out_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let args = std.os.args()
+    if args.len() > 1u64 {
+        return emit_error_json("expected at most 1 argument (record|replay|diff|gate|fuzz|--session)", mut out_buf)
+    }
+
+    if args.len() == 0u64 {
+        match read_all_stdin_bounded() {
+            .Failed { detail } => emit_error_json(detail, mut out_buf),
+            .Ready { bytes } => {
+                let req = try {
+                    core.validate_and_decode_session_request(bytes.view_of())?
+                } catch {
+                    e => {
+                        return emit_error_json(core.CassetteError.message(e), mut out_buf)
+                    }
+                }
+                dispatch_session_request(req, false, mut out_buf)
+            },
+        }
+    } else {
+        let subcmd = args[0u64]
+        if subcmd == "--session" {
+            run_session_loop(mut out_buf)
+        } else if subcmd == "record"
+            || subcmd == "replay"
+            || subcmd == "diff"
+            || subcmd == "gate"
+            || subcmd == "fuzz"
+        {
+            match read_all_stdin_bounded() {
+                .Failed { detail } => emit_error_json(detail, mut out_buf),
+                .Ready { bytes } => run_one_shot_bytes(subcmd, bytes.view_of(), mut out_buf),
+            }
+        } else {
+            emit_error_json("unknown subcommand: $subcmd", mut out_buf)
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    run_cli()
+}

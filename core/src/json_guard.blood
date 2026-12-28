@@ -1,0 +1,1094 @@
+namespace core
+
+priv struct CanonEntry {
+    pub key: str,
+    pub start: u64,
+    pub end: u64,
+}
+
+priv fn map_json_bad(b: std.json.Bad, src: [u8]) -> CassetteError {
+    CassetteError.InvalidJson {
+        detail: b.format_in(src),
+        offset: b.offset(),
+    }
+}
+
+priv fn check_single_doc(raw: [u8]) fails { CassetteError } {
+    if raw.len() == 0u64 {
+        fail .InvalidJson { detail: "empty JSON input", offset: 0u64 }
+    }
+    let probe = std.json.Cursor.new(raw)
+    let has_doc = match try {
+        probe.next_doc()?
+    } catch {
+        b => {
+            fail map_json_bad(b, raw)
+        }
+    } {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !has_doc {
+        fail .InvalidJson { detail: "empty JSON document", offset: 0u64 }
+    }
+    if !probe.at_end() {
+        fail .InvalidJson {
+            detail: "trailing tokens after JSON document",
+            offset: probe.offset(),
+        }
+    }
+}
+
+priv fn validate_cursor_recursive(cur: std.json.Cursor, src: [u8]) fails { CassetteError } {
+    let k = try {
+        cur.kind()?
+    } catch {
+        b => {
+            fail map_json_bad(b, src)
+        }
+    }
+    match k {
+        .Null | .Bool | .Number | .Str => {
+            let scalar = cur
+            try {
+                scalar.skip_value()?
+            } catch {
+                b => {
+                    fail map_json_bad(b, src)
+                }
+            }
+        },
+        .Array => {
+            let arr = cur
+            loop {
+                let elem_opt = try {
+                    arr.next_elem()?
+                } catch {
+                    b => {
+                        fail map_json_bad(b, src)
+                    }
+                }
+                match elem_opt {
+                    .Some(elem) => validate_cursor_recursive(elem, src)?,
+                    .None => break,
+                }
+            }
+        },
+        .Object => {
+            let obj = cur
+            let keys: Vec<str> = Vec.new()
+            loop {
+                let field_opt = try {
+                    obj.next_field()?
+                } catch {
+                    b => {
+                        fail map_json_bad(b, src)
+                    }
+                }
+                match field_opt {
+                    .Some(f) => {
+                        let key_s = try {
+                            f.key_str()?
+                        } catch {
+                            b => {
+                                fail map_json_bad(b, src)
+                            }
+                        }
+                        keys.push(move key_s)
+                        validate_cursor_recursive(f.value, src)?
+                    },
+                    .None => break,
+                }
+            }
+            keys.sort()
+            let n = keys.len()
+            for i in 1u64..n {
+                if keys[i] == keys[i - 1u64] {
+                    fail .ValidationFailed {
+                        detail: "duplicate JSON key: ${keys[i]}",
+                    }
+                }
+            }
+        },
+    }
+}
+
+pub fn validate_json_strict(raw: [u8]) fails { CassetteError } {
+    check_single_doc(raw)?
+    validate_cursor_recursive(std.json.Cursor.new(raw), raw)?
+}
+
+priv fn canonicalize_cursor(cur: std.json.Cursor, src: [u8], mut out: std.bytes.Bytes) fails { CassetteError } {
+    let k = try {
+        cur.kind()?
+    } catch {
+        b => {
+            fail map_json_bad(b, src)
+        }
+    }
+    match k {
+        .Null => {
+            try {
+                cur.as_null()?
+            } catch {
+                b => {
+                    fail map_json_bad(b, src)
+                }
+            }
+            out.push_str("null")
+        },
+        .Bool => {
+            let v = try {
+                cur.as_bool()?
+            } catch {
+                b => {
+                    fail map_json_bad(b, src)
+                }
+            }
+            if v {
+                out.push_str("true")
+            } else {
+                out.push_str("false")
+            }
+        },
+        .Number => {
+            let raw_num = try {
+                cur.raw()?
+            } catch {
+                b => {
+                    fail map_json_bad(b, src)
+                }
+            }
+            out.push_bytes(raw_num)
+        },
+        .Str => {
+            let s = try {
+                cur.as_str()?
+            } catch {
+                b => {
+                    fail map_json_bad(b, src)
+                }
+            }
+            std.json.push_str(mut out, s)
+        },
+        .Array => {
+            out.push_byte(91u8)
+            let arr = cur
+            let first: bool = true
+            loop {
+                let elem_opt = try {
+                    arr.next_elem()?
+                } catch {
+                    b => {
+                        fail map_json_bad(b, src)
+                    }
+                }
+                match elem_opt {
+                    .Some(elem) => {
+                        if !first {
+                            out.push_byte(44u8)
+                        }
+                        first = false
+                        canonicalize_cursor(elem, src, mut out)?
+                    },
+                    .None => break,
+                }
+            }
+            out.push_byte(93u8)
+        },
+        .Object => {
+            let obj = cur
+            let entries: Vec<CanonEntry> = Vec.new()
+            let val_buf = std.bytes.Bytes.new()
+            loop {
+                let field_opt = try {
+                    obj.next_field()?
+                } catch {
+                    b => {
+                        fail map_json_bad(b, src)
+                    }
+                }
+                match field_opt {
+                    .Some(f) => {
+                        let key_s = try {
+                            f.key_str()?
+                        } catch {
+                            b => {
+                                fail map_json_bad(b, src)
+                            }
+                        }
+                        let start = val_buf.len()
+                        canonicalize_cursor(f.value, src, mut val_buf)?
+                        let end = val_buf.len()
+                        entries.push(CanonEntry { key: move key_s, start: start, end: end })
+                    },
+                    .None => break,
+                }
+            }
+            entries.sort_by { a, b => a.key.cmp(b.key) }
+            let n = entries.len()
+            for i in 1u64..n {
+                if entries[i].key == entries[i - 1u64].key {
+                    fail .ValidationFailed {
+                        detail: "duplicate JSON key: ${entries[i].key}",
+                    }
+                }
+            }
+            let val_slice = val_buf.view_of()
+            out.push_byte(123u8)
+            for i in 0u64..n {
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                std.json.push_str(mut out, entries[i].key)
+                out.push_byte(58u8)
+                out.push_bytes(val_slice[entries[i].start..entries[i].end])
+            }
+            out.push_byte(125u8)
+        },
+    }
+}
+
+pub fn canonicalize_json_into(raw: [u8], mut out: std.bytes.Bytes) fails { CassetteError } {
+    check_single_doc(raw)?
+    out.clear()
+    canonicalize_cursor(std.json.Cursor.new(raw), raw, mut out)?
+}
+
+pub fn canonicalize_json_bytes(raw: [u8]) -> str fails { CassetteError } {
+    check_single_doc(raw)?
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    canonicalize_cursor(std.json.Cursor.new(raw), raw, mut out)?
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => {
+            fail .InvalidJson { detail: "non-UTF8 output", offset: 0u64 }
+        }
+    }
+}
+
+pub fn canonicalize_json_str(s: str) -> str fails { CassetteError } {
+    let bytes = std.bytes.of_str(s)
+    canonicalize_json_bytes(bytes.view_of())?
+}
+
+priv fn skip_scalar_value(cur: std.json.Cursor, src: [u8]) fails { CassetteError } {
+    let k = try {
+        cur.kind()?
+    } catch {
+        b => {
+            fail map_json_bad(b, src)
+        }
+    }
+    if k == .Object || k == .Array {
+        fail .ValidationFailed { detail: "expected scalar JSON value" }
+    }
+    let c = cur
+    try {
+        c.skip_value()?
+    } catch {
+        b => {
+            fail map_json_bad(b, src)
+        }
+    }
+}
+
+priv fn check_dup_bit(seen: u64, bit: u64, name: str) -> u64 fails { CassetteError } {
+    if (seen & bit) != 0u64 {
+        fail .ValidationFailed {
+            detail: "duplicate JSON key: ${name}",
+        }
+    }
+    seen | bit
+}
+
+priv fn validate_single_u64_wrapper(cur: std.json.Cursor, src: [u8], expected_key: str) fails { CassetteError } {
+    let k = try {
+        cur.kind()?
+    } catch {
+        b => {
+            fail map_json_bad(b, src)
+        }
+    }
+    if k != .Object {
+        fail .ValidationFailed { detail: "expected object for FaultKind payload" }
+    }
+    let obj = cur
+    let count: u64 = 0u64
+    loop {
+        let field_opt = try {
+            obj.next_field()?
+        } catch {
+            b => {
+                fail map_json_bad(b, src)
+            }
+        }
+        match field_opt {
+            .Some(f) => {
+                if !f.key_eq(expected_key) {
+                    let key_s = try {
+                        f.key_str()?
+                    } catch {
+                        b => {
+                            fail map_json_bad(b, src)
+                        }
+                    }
+                    fail .ValidationFailed {
+                        detail: "unexpected FaultKind payload field: ${key_s}",
+                    }
+                }
+                if count > 0u64 {
+                    fail .ValidationFailed {
+                        detail: "duplicate JSON key: ${expected_key}",
+                    }
+                }
+                skip_scalar_value(f.value, src)?
+                count = count + 1u64
+            },
+            .None => break,
+        }
+    }
+    if count != 1u64 {
+        fail .ValidationFailed { detail: "FaultKind payload must contain field ${expected_key}" }
+    }
+}
+
+priv fn validate_fault_kind_cursor(cur: std.json.Cursor, src: [u8]) fails { CassetteError } {
+    let k = try {
+        cur.kind()?
+    } catch {
+        b => {
+            fail map_json_bad(b, src)
+        }
+    }
+    match k {
+        .Str => {
+            let s = try {
+                cur.as_str()?
+            } catch {
+                b => {
+                    fail map_json_bad(b, src)
+                }
+            }
+            if s != "Clean" && s != "LostAck" {
+                fail .ValidationFailed { detail: "unknown unit FaultKind: ${s}" }
+            }
+        },
+        .Object => {
+            let obj = cur
+            let count: u64 = 0u64
+            loop {
+                let field_opt = try {
+                    obj.next_field()?
+                } catch {
+                    b => {
+                        fail map_json_bad(b, src)
+                    }
+                }
+                match field_opt {
+                    .Some(f) => {
+                        if count > 0u64 {
+                            fail .ValidationFailed { detail: "FaultKind object must have exactly 1 variant key" }
+                        }
+                        count = count + 1u64
+                        if f.key_eq("Timeout") {
+                            validate_single_u64_wrapper(f.value, src, "timeout_ms")?
+                        } else if f.key_eq("RateLimit429") {
+                            validate_single_u64_wrapper(f.value, src, "retry_after_ms")?
+                        } else if f.key_eq("MalformedJson") {
+                            validate_single_u64_wrapper(f.value, src, "truncate_at")?
+                        } else if f.key_eq("DuplicateResponse") {
+                            validate_single_u64_wrapper(f.value, src, "count")?
+                        } else {
+                            let tag = try {
+                                f.key_str()?
+                            } catch {
+                                b => {
+                                    fail map_json_bad(b, src)
+                                }
+                            }
+                            fail .ValidationFailed { detail: "unknown FaultKind variant: ${tag}" }
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            if count != 1u64 {
+                fail .ValidationFailed { detail: "FaultKind object must have 1 variant key" }
+            }
+        },
+        _ => {
+            fail .ValidationFailed { detail: "FaultKind must be a string or single-key object" }
+        },
+    }
+}
+
+priv fn validate_tool_step_cursor(cur: std.json.Cursor, src: [u8]) fails { CassetteError } {
+    let k = try {
+        cur.kind()?
+    } catch {
+        b => {
+            fail map_json_bad(b, src)
+        }
+    }
+    if k != .Object {
+        fail .ValidationFailed { detail: "ToolStep must be a JSON object" }
+    }
+    let obj = cur
+    let seen: u64 = 0u64
+    loop {
+        let field_opt = try {
+            obj.next_field()?
+        } catch {
+            b => {
+                fail map_json_bad(b, src)
+            }
+        }
+        match field_opt {
+            .Some(f) => {
+                if f.key_eq("step") {
+                    seen = check_dup_bit(seen, 1u64, "step")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("call_id") {
+                    seen = check_dup_bit(seen, 2u64, "call_id")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("tool") {
+                    seen = check_dup_bit(seen, 4u64, "tool")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("args_json") {
+                    seen = check_dup_bit(seen, 8u64, "args_json")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("response_json") {
+                    seen = check_dup_bit(seen, 16u64, "response_json")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("expected_status") {
+                    seen = check_dup_bit(seen, 32u64, "expected_status")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("fault") {
+                    seen = check_dup_bit(seen, 64u64, "fault")?
+                    validate_fault_kind_cursor(f.value, src)?
+                } else {
+                    let key_s = try {
+                        f.key_str()?
+                    } catch {
+                        b => {
+                            fail map_json_bad(b, src)
+                        }
+                    }
+                    fail .ValidationFailed { detail: "unknown ToolStep field: ${key_s}" }
+                }
+            },
+            .None => break,
+        }
+    }
+}
+
+priv fn validate_tool_steps_array(cur: std.json.Cursor, src: [u8]) fails { CassetteError } {
+    let k = try {
+        cur.kind()?
+    } catch {
+        b => {
+            fail map_json_bad(b, src)
+        }
+    }
+    if k != .Array {
+        fail .ValidationFailed { detail: "steps must be a JSON array" }
+    }
+    let arr = cur
+    loop {
+        let elem_opt = try {
+            arr.next_elem()?
+        } catch {
+            b => {
+                fail map_json_bad(b, src)
+            }
+        }
+        match elem_opt {
+            .Some(elem) => validate_tool_step_cursor(elem, src)?,
+            .None => break,
+        }
+    }
+}
+
+priv fn validate_record_input_cursor(cur: std.json.Cursor, src: [u8]) fails { CassetteError } {
+    let k = try {
+        cur.kind()?
+    } catch {
+        b => {
+            fail map_json_bad(b, src)
+        }
+    }
+    if k != .Object {
+        fail .ValidationFailed { detail: "RecordInput must be a JSON object" }
+    }
+    let obj = cur
+    let seen: u64 = 0u64
+    loop {
+        let field_opt = try {
+            obj.next_field()?
+        } catch {
+            b => {
+                fail map_json_bad(b, src)
+            }
+        }
+        match field_opt {
+            .Some(f) => {
+                if f.key_eq("cassette_id") {
+                    seen = check_dup_bit(seen, 1u64, "cassette_id")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("seed") {
+                    seen = check_dup_bit(seen, 2u64, "seed")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("steps") {
+                    seen = check_dup_bit(seen, 4u64, "steps")?
+                    validate_tool_steps_array(f.value, src)?
+                } else {
+                    let key_s = try {
+                        f.key_str()?
+                    } catch {
+                        b => {
+                            fail map_json_bad(b, src)
+                        }
+                    }
+                    fail .ValidationFailed { detail: "unknown RecordInput field: ${key_s}" }
+                }
+            },
+            .None => break,
+        }
+    }
+    if !obj.at_end() {
+        fail .InvalidJson {
+            detail: "trailing tokens after JSON document",
+            offset: obj.offset(),
+        }
+    }
+}
+
+priv fn validate_cassette_cursor(cur: std.json.Cursor, src: [u8], require_eof: bool) fails { CassetteError } {
+    let k = try {
+        cur.kind()?
+    } catch {
+        b => {
+            fail map_json_bad(b, src)
+        }
+    }
+    if k != .Object {
+        fail .ValidationFailed { detail: "Cassette must be a JSON object" }
+    }
+    let obj = cur
+    let seen: u64 = 0u64
+    loop {
+        let field_opt = try {
+            obj.next_field()?
+        } catch {
+            b => {
+                fail map_json_bad(b, src)
+            }
+        }
+        match field_opt {
+            .Some(f) => {
+                if f.key_eq("version") {
+                    seen = check_dup_bit(seen, 1u64, "version")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("cassette_id") {
+                    seen = check_dup_bit(seen, 2u64, "cassette_id")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("seed") {
+                    seen = check_dup_bit(seen, 4u64, "seed")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("steps") {
+                    seen = check_dup_bit(seen, 8u64, "steps")?
+                    validate_tool_steps_array(f.value, src)?
+                } else {
+                    let key_s = try {
+                        f.key_str()?
+                    } catch {
+                        b => {
+                            fail map_json_bad(b, src)
+                        }
+                    }
+                    fail .ValidationFailed { detail: "unknown Cassette field: ${key_s}" }
+                }
+            },
+            .None => break,
+        }
+    }
+    if require_eof && !obj.at_end() {
+        fail .InvalidJson {
+            detail: "trailing tokens after JSON document",
+            offset: obj.offset(),
+        }
+    }
+}
+
+priv fn validate_observed_step_cursor(cur: std.json.Cursor, src: [u8]) fails { CassetteError } {
+    let k = try {
+        cur.kind()?
+    } catch {
+        b => {
+            fail map_json_bad(b, src)
+        }
+    }
+    if k != .Object {
+        fail .ValidationFailed { detail: "ObservedStep must be a JSON object" }
+    }
+    let obj = cur
+    let seen: u64 = 0u64
+    loop {
+        let field_opt = try {
+            obj.next_field()?
+        } catch {
+            b => {
+                fail map_json_bad(b, src)
+            }
+        }
+        match field_opt {
+            .Some(f) => {
+                if f.key_eq("step") {
+                    seen = check_dup_bit(seen, 1u64, "step")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("call_id") {
+                    seen = check_dup_bit(seen, 2u64, "call_id")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("tool") {
+                    seen = check_dup_bit(seen, 4u64, "tool")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("args_json") {
+                    seen = check_dup_bit(seen, 8u64, "args_json")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("response_json") {
+                    seen = check_dup_bit(seen, 16u64, "response_json")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("status") {
+                    seen = check_dup_bit(seen, 32u64, "status")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("http_status") {
+                    seen = check_dup_bit(seen, 64u64, "http_status")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("latency_ms") {
+                    seen = check_dup_bit(seen, 128u64, "latency_ms")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("ack_received") {
+                    seen = check_dup_bit(seen, 256u64, "ack_received")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("response_count") {
+                    seen = check_dup_bit(seen, 512u64, "response_count")?
+                    skip_scalar_value(f.value, src)?
+                } else {
+                    let key_s = try {
+                        f.key_str()?
+                    } catch {
+                        b => {
+                            fail map_json_bad(b, src)
+                        }
+                    }
+                    fail .ValidationFailed { detail: "unknown ObservedStep field: ${key_s}" }
+                }
+            },
+            .None => break,
+        }
+    }
+}
+
+priv fn validate_observed_trace_cursor(cur: std.json.Cursor, src: [u8], require_eof: bool) fails { CassetteError } {
+    let k = try {
+        cur.kind()?
+    } catch {
+        b => {
+            fail map_json_bad(b, src)
+        }
+    }
+    if k != .Object {
+        fail .ValidationFailed { detail: "ObservedTrace must be a JSON object" }
+    }
+    let obj = cur
+    let seen: u64 = 0u64
+    loop {
+        let field_opt = try {
+            obj.next_field()?
+        } catch {
+            b => {
+                fail map_json_bad(b, src)
+            }
+        }
+        match field_opt {
+            .Some(f) => {
+                if f.key_eq("cassette_id") {
+                    seen = check_dup_bit(seen, 1u64, "cassette_id")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("steps") {
+                    seen = check_dup_bit(seen, 2u64, "steps")?
+                    let ak = try {
+                        f.value.kind()?
+                    } catch {
+                        b => {
+                            fail map_json_bad(b, src)
+                        }
+                    }
+                    if ak != .Array {
+                        fail .ValidationFailed { detail: "ObservedTrace.steps must be a JSON array" }
+                    }
+                    let arr = f.value
+                    loop {
+                        let elem_opt = try {
+                            arr.next_elem()?
+                        } catch {
+                            b => {
+                                fail map_json_bad(b, src)
+                            }
+                        }
+                        match elem_opt {
+                            .Some(elem) => validate_observed_step_cursor(elem, src)?,
+                            .None => break,
+                        }
+                    }
+                } else {
+                    let key_s = try {
+                        f.key_str()?
+                    } catch {
+                        b => {
+                            fail map_json_bad(b, src)
+                        }
+                    }
+                    fail .ValidationFailed { detail: "unknown ObservedTrace field: ${key_s}" }
+                }
+            },
+            .None => break,
+        }
+    }
+    if require_eof && !obj.at_end() {
+        fail .InvalidJson {
+            detail: "trailing tokens after JSON document",
+            offset: obj.offset(),
+        }
+    }
+}
+
+priv fn validate_trace_pair_cursor(cur: std.json.Cursor, src: [u8]) fails { CassetteError } {
+    let k = try {
+        cur.kind()?
+    } catch {
+        b => {
+            fail map_json_bad(b, src)
+        }
+    }
+    if k != .Object {
+        fail .ValidationFailed { detail: "input must be a JSON object" }
+    }
+    let obj = cur
+    let seen: u64 = 0u64
+    loop {
+        let field_opt = try {
+            obj.next_field()?
+        } catch {
+            b => {
+                fail map_json_bad(b, src)
+            }
+        }
+        match field_opt {
+            .Some(f) => {
+                if f.key_eq("cassette") {
+                    seen = check_dup_bit(seen, 1u64, "cassette")?
+                    validate_cassette_cursor(f.value, src, false)?
+                } else if f.key_eq("observed") {
+                    seen = check_dup_bit(seen, 2u64, "observed")?
+                    validate_observed_trace_cursor(f.value, src, false)?
+                } else {
+                    let key_s = try {
+                        f.key_str()?
+                    } catch {
+                        b => {
+                            fail map_json_bad(b, src)
+                        }
+                    }
+                    fail .ValidationFailed { detail: "unknown request field: ${key_s}" }
+                }
+            },
+            .None => break,
+        }
+    }
+    if !obj.at_end() {
+        fail .InvalidJson {
+            detail: "trailing tokens after JSON document",
+            offset: obj.offset(),
+        }
+    }
+}
+
+priv fn validate_fuzz_input_cursor(cur: std.json.Cursor, src: [u8]) fails { CassetteError } {
+    let k = try {
+        cur.kind()?
+    } catch {
+        b => {
+            fail map_json_bad(b, src)
+        }
+    }
+    if k != .Object {
+        fail .ValidationFailed { detail: "FuzzInput must be a JSON object" }
+    }
+    let obj = cur
+    let seen: u64 = 0u64
+    loop {
+        let field_opt = try {
+            obj.next_field()?
+        } catch {
+            b => {
+                fail map_json_bad(b, src)
+            }
+        }
+        match field_opt {
+            .Some(f) => {
+                if f.key_eq("cassette") {
+                    seen = check_dup_bit(seen, 1u64, "cassette")?
+                    validate_cassette_cursor(f.value, src, false)?
+                } else if f.key_eq("seed") {
+                    seen = check_dup_bit(seen, 2u64, "seed")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("rounds") {
+                    seen = check_dup_bit(seen, 4u64, "rounds")?
+                    skip_scalar_value(f.value, src)?
+                } else {
+                    let key_s = try {
+                        f.key_str()?
+                    } catch {
+                        b => {
+                            fail map_json_bad(b, src)
+                        }
+                    }
+                    fail .ValidationFailed { detail: "unknown FuzzInput field: ${key_s}" }
+                }
+            },
+            .None => break,
+        }
+    }
+    if !obj.at_end() {
+        fail .InvalidJson {
+            detail: "trailing tokens after JSON document",
+            offset: obj.offset(),
+        }
+    }
+}
+
+priv fn validate_session_request_cursor(cur: std.json.Cursor, src: [u8]) fails { CassetteError } {
+    let k = try {
+        cur.kind()?
+    } catch {
+        b => {
+            fail map_json_bad(b, src)
+        }
+    }
+    if k != .Object {
+        fail .ValidationFailed { detail: "SessionRequest must be a JSON object" }
+    }
+    let obj = cur
+    let seen: u64 = 0u64
+    loop {
+        let field_opt = try {
+            obj.next_field()?
+        } catch {
+            b => {
+                fail map_json_bad(b, src)
+            }
+        }
+        match field_opt {
+            .Some(f) => {
+                if f.key_eq("op") {
+                    seen = check_dup_bit(seen, 1u64, "op")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("cassette_id") {
+                    seen = check_dup_bit(seen, 2u64, "cassette_id")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("seed") {
+                    seen = check_dup_bit(seen, 4u64, "seed")?
+                    skip_scalar_value(f.value, src)?
+                } else if f.key_eq("steps") {
+                    seen = check_dup_bit(seen, 8u64, "steps")?
+                    let vk = try {
+                        f.value.kind()?
+                    } catch {
+                        b => {
+                            fail map_json_bad(b, src)
+                        }
+                    }
+                    if vk != .Null {
+                        validate_tool_steps_array(f.value, src)?
+                    } else {
+                        skip_scalar_value(f.value, src)?
+                    }
+                } else if f.key_eq("cassette") {
+                    seen = check_dup_bit(seen, 16u64, "cassette")?
+                    let vk = try {
+                        f.value.kind()?
+                    } catch {
+                        b => {
+                            fail map_json_bad(b, src)
+                        }
+                    }
+                    if vk != .Null {
+                        validate_cassette_cursor(f.value, src, false)?
+                    } else {
+                        skip_scalar_value(f.value, src)?
+                    }
+                } else if f.key_eq("observed") {
+                    seen = check_dup_bit(seen, 32u64, "observed")?
+                    let vk = try {
+                        f.value.kind()?
+                    } catch {
+                        b => {
+                            fail map_json_bad(b, src)
+                        }
+                    }
+                    if vk != .Null {
+                        validate_observed_trace_cursor(f.value, src, false)?
+                    } else {
+                        skip_scalar_value(f.value, src)?
+                    }
+                } else if f.key_eq("rounds") {
+                    seen = check_dup_bit(seen, 64u64, "rounds")?
+                    skip_scalar_value(f.value, src)?
+                } else {
+                    let key_s = try {
+                        f.key_str()?
+                    } catch {
+                        b => {
+                            fail map_json_bad(b, src)
+                        }
+                    }
+                    fail .ValidationFailed { detail: "unknown request envelope field: ${key_s}" }
+                }
+            },
+            .None => break,
+        }
+    }
+    if !obj.at_end() {
+        fail .InvalidJson {
+            detail: "trailing tokens after JSON document",
+            offset: obj.offset(),
+        }
+    }
+}
+
+priv fn check_cassette_version(c: Cassette) fails { CassetteError } {
+    if c.version != SCHEMA_VERSION {
+        fail .UnsupportedVersion { got: c.version.clone() }
+    }
+}
+
+priv fn check_cassette_id_match(c: Cassette, obs: ObservedTrace) fails { CassetteError } {
+    if obs.cassette_id != c.cassette_id {
+        fail .ValidationFailed {
+            detail: "observed.cassette_id does not match cassette.cassette_id",
+        }
+    }
+}
+
+pub fn validate_and_decode_record_input(raw: [u8]) -> RecordInput fails { CassetteError } {
+    if raw.len() == 0u64 {
+        fail .InvalidJson { detail: "empty JSON input", offset: 0u64 }
+    }
+    let doc = std.json.Cursor.new(raw)
+    validate_record_input_cursor(doc, raw)?
+    try {
+        std.json.decode_bytes<RecordInput>(raw)?
+    } catch {
+        b => {
+            fail map_json_bad(b, raw)
+        }
+    }
+}
+
+pub fn validate_and_decode_cassette(raw: [u8]) -> Cassette fails { CassetteError } {
+    if raw.len() == 0u64 {
+        fail .InvalidJson { detail: "empty JSON input", offset: 0u64 }
+    }
+    let doc = std.json.Cursor.new(raw)
+    validate_cassette_cursor(doc, raw, true)?
+    let c = try {
+        std.json.decode_bytes<Cassette>(raw)?
+    } catch {
+        b => {
+            fail map_json_bad(b, raw)
+        }
+    }
+    check_cassette_version(c)?
+    c
+}
+
+pub fn validate_and_decode_observed_trace(raw: [u8]) -> ObservedTrace fails { CassetteError } {
+    if raw.len() == 0u64 {
+        fail .InvalidJson { detail: "empty JSON input", offset: 0u64 }
+    }
+    let doc = std.json.Cursor.new(raw)
+    validate_observed_trace_cursor(doc, raw, true)?
+    try {
+        std.json.decode_bytes<ObservedTrace>(raw)?
+    } catch {
+        b => {
+            fail map_json_bad(b, raw)
+        }
+    }
+}
+
+pub fn validate_and_decode_trace_pair(raw: [u8]) -> TracePairInput fails { CassetteError } {
+    if raw.len() == 0u64 {
+        fail .InvalidJson { detail: "empty JSON input", offset: 0u64 }
+    }
+    let doc = std.json.Cursor.new(raw)
+    validate_trace_pair_cursor(doc, raw)?
+    let pair = try {
+        std.json.decode_bytes<TracePairInput>(raw)?
+    } catch {
+        b => {
+            fail map_json_bad(b, raw)
+        }
+    }
+    check_cassette_version(pair.cassette)?
+    check_cassette_id_match(pair.cassette, pair.observed)?
+    pair
+}
+
+pub fn validate_and_decode_fuzz_input(raw: [u8]) -> FuzzInput fails { CassetteError } {
+    if raw.len() == 0u64 {
+        fail .InvalidJson { detail: "empty JSON input", offset: 0u64 }
+    }
+    let doc = std.json.Cursor.new(raw)
+    validate_fuzz_input_cursor(doc, raw)?
+    let inp = try {
+        std.json.decode_bytes<FuzzInput>(raw)?
+    } catch {
+        b => {
+            fail map_json_bad(b, raw)
+        }
+    }
+    check_cassette_version(inp.cassette)?
+    inp
+}
+
+pub fn validate_and_decode_session_request(raw: [u8]) -> SessionRequest fails { CassetteError } {
+    if raw.len() == 0u64 {
+        fail .InvalidJson { detail: "empty JSON input", offset: 0u64 }
+    }
+    let doc = std.json.Cursor.new(raw)
+    validate_session_request_cursor(doc, raw)?
+    let req = try {
+        std.json.decode_bytes<SessionRequest>(raw)?
+    } catch {
+        b => {
+            fail map_json_bad(b, raw)
+        }
+    }
+    match req.cassette {
+        .Some(c) => {
+            check_cassette_version(c)?
+            if req.op == "replay" || req.op == "diff" || req.op == "gate" {
+                match req.observed {
+                    .Some(obs) => check_cassette_id_match(c, obs)?,
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    req
+}

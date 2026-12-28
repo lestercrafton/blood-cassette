@@ -1,0 +1,284 @@
+namespace core
+
+pub fn record_steps(cassette_id: str, seed: u64, steps: Vec<ToolStep>) -> Cassette fails { CassetteError } {
+    let canon_steps: Vec<ToolStep> = Vec.with_capacity(steps.len())
+    let n = steps.len()
+    for i in 0u64..n {
+        let s = steps[i]
+        if s.expected_status != "ok" && s.expected_status != "fault" {
+            fail .ValidationFailed {
+                detail: "invalid expected_status at step ${s.step}: ${s.expected_status}",
+            }
+        }
+        let args_canon = canonicalize_json_str(s.args_json)?
+        let resp_canon = canonicalize_json_str(s.response_json)?
+        canon_steps.push(ToolStep {
+            step: s.step,
+            call_id: s.call_id.clone(),
+            tool: s.tool.clone(),
+            args_json: move args_canon,
+            response_json: move resp_canon,
+            expected_status: s.expected_status.clone(),
+            fault: s.fault,
+        })
+    }
+    Cassette {
+        version: SCHEMA_VERSION,
+        cassette_id: cassette_id.clone(),
+        seed: seed,
+        steps: move canon_steps,
+    }
+}
+
+pub fn record_cassette(raw_json: [u8]) -> Cassette fails { CassetteError } {
+    let inp = validate_and_decode_record_input(raw_json)?
+    record_steps(inp.cassette_id, inp.seed, inp.steps)?
+}
+
+pub fn replay_trace(c: Cassette, obs: ObservedTrace) -> Receipt {
+    let scratch = std.bytes.Bytes.with_capacity(256u64)
+    let diffs: Vec<DiffEntry> = Vec.new()
+    if obs.cassette_id != c.cassette_id {
+        diffs.push(DiffEntry {
+            step: 0u64,
+            kind: "order_mismatch",
+            detail: "observed.cassette_id does not match cassette.cassette_id",
+        })
+    }
+    let (permit, slots) = open_replay_with_scratch(c, mut scratch)
+    let fault_classes: Vec<str> = Vec.new()
+    let seen_call_ids: Vec<str> = Vec.new()
+    let idx: u64 = 0u64
+    let obs_len = obs.steps.len()
+
+    std.Vec.drain_with(move slots) { move slot =>
+        if idx < obs_len {
+            let call_id_copy = obs.steps[idx].call_id.clone()
+            let (diff_opt, fault_opt) = consume_slot_with_scratch(
+                mut permit,
+                move slot,
+                obs.steps[idx],
+                seen_call_ids,
+                mut scratch,
+            )
+            seen_call_ids.push(move call_id_copy)
+            match diff_opt {
+                .Some(d) => diffs.push(move d),
+                .None => {},
+            }
+            match fault_opt {
+                .Some(fc) => {
+                    if !fault_classes.contains(fc) {
+                        fault_classes.push(move fc)
+                    }
+                },
+                .None => {},
+            }
+        } else {
+            let step_idx = CassetteSlot.index(slot)
+            let tool_name = CassetteSlot.tool_name(slot)
+            abort_slot(mut permit, move slot)
+            diffs.push(DiffEntry {
+                step: step_idx,
+                kind: "missing_step",
+                detail: "missing observed step at index ${step_idx} (${tool_name})",
+            })
+        }
+        idx = idx + 1u64
+    }
+
+    let extra_steps: u64 = if obs_len > idx { obs_len - idx } else { 0u64 }
+    let extra_faults: u64 = 0u64
+    for j in idx..obs_len {
+        let extra = obs.steps[j]
+        let dup_extra = seen_call_ids.contains(extra.call_id)
+        seen_call_ids.push(extra.call_id.clone())
+        if dup_extra || extra.response_count > 1u64 || extra.status == "duplicate_response" {
+            extra_faults = extra_faults.saturating_add(1u64)
+            if !fault_classes.contains("duplicate_response") {
+                fault_classes.push("duplicate_response")
+            }
+            diffs.push(DiffEntry {
+                step: extra.step,
+                kind: "duplicate_response",
+                detail: "duplicate response at extra step index ${j} (${extra.tool})",
+            })
+        } else {
+            diffs.push(DiffEntry {
+                step: extra.step,
+                kind: "extra_step",
+                detail: "unexpected extra step at index ${j} (${extra.tool})",
+            })
+        }
+    }
+
+    let rec = finish_replay(move permit, extra_steps, move diffs, move fault_classes)
+    rec.faults_detected = rec.faults_detected.saturating_add(extra_faults)
+    rec
+}
+
+pub fn diff_traces(c: Cassette, obs: ObservedTrace) -> Vec<DiffEntry> {
+    let r = replay_trace(c, obs)
+    r.diffs
+}
+
+pub fn diff_report(c: Cassette, obs: ObservedTrace) -> DiffReport {
+    let r = replay_trace(c, obs)
+    let ident = r.verdict == "PASS" && r.diffs.is_empty()
+    DiffReport {
+        identical: ident,
+        diffs: r.diffs,
+    }
+}
+
+pub fn gate_trace(c: Cassette, obs: ObservedTrace) -> GateReport {
+    let r = replay_trace(c, obs)
+    let ok = r.verdict == "PASS"
+        && r.diffs.is_empty()
+        && r.faults_detected == 0u64
+        && r.consumed_steps == r.expected_steps
+    GateReport {
+        version: r.version,
+        cassette_id: r.cassette_id,
+        passed: ok,
+        verdict: r.verdict,
+        expected_steps: r.expected_steps,
+        consumed_steps: r.consumed_steps,
+        faults_detected: r.faults_detected,
+        fault_classes: r.fault_classes,
+        diffs: r.diffs,
+    }
+}
+
+pub fn build_clean_observed(c: Cassette) -> ObservedTrace {
+    let obs_steps: Vec<ObservedStep> = Vec.with_capacity(c.steps.len())
+    let n = c.steps.len()
+    for i in 0u64..n {
+        obs_steps.push(inject_fault(c.steps[i], FaultKind.Clean))
+    }
+    ObservedTrace {
+        cassette_id: c.cassette_id.clone(),
+        steps: move obs_steps,
+    }
+}
+
+pub fn fuzz_cassette(c: Cassette, seed: u64, rounds: u64) -> FuzzReport {
+    let t = std.tape.fresh(seed)
+    let n_steps = c.steps.len()
+    let faults_injected: u64 = 0u64
+    let faults_caught: u64 = 0u64
+    let clean_false_rejects: u64 = 0u64
+
+    if n_steps == 0u64 {
+        for _r in 0u64..rounds {
+            let obs = build_clean_observed(c)
+            let rec = replay_trace(c, obs)
+            if rec.verdict != "PASS" {
+                clean_false_rejects = clean_false_rejects.saturating_add(1u64)
+            }
+        }
+    } else {
+        for r in 0u64..rounds {
+            let mode = r % 6u64
+            if mode == 0u64 {
+                let clean_steps: Vec<ToolStep> = Vec.with_capacity(n_steps)
+                for i in 0u64..n_steps {
+                    let s = c.steps[i]
+                    clean_steps.push(ToolStep {
+                        step: s.step,
+                        call_id: s.call_id.clone(),
+                        tool: s.tool.clone(),
+                        args_json: s.args_json.clone(),
+                        response_json: s.response_json.clone(),
+                        expected_status: "ok",
+                        fault: FaultKind.Clean,
+                    })
+                }
+                let c_clean = Cassette {
+                    version: c.version.clone(),
+                    cassette_id: c.cassette_id.clone(),
+                    seed: c.seed,
+                    steps: move clean_steps,
+                }
+                let obs = build_clean_observed(c_clean)
+                let rec = replay_trace(c_clean, obs)
+                if rec.verdict != "PASS" || !rec.diffs.is_empty() {
+                    clean_false_rejects = clean_false_rejects.saturating_add(1u64)
+                }
+            } else {
+                let target = t.pick(n_steps)
+                let fault_kind = if mode == 1u64 {
+                    FaultKind.LostAck
+                } else if mode == 2u64 {
+                    FaultKind.Timeout { timeout_ms: 500u64.saturating_add(t.pick(5000u64)) }
+                } else if mode == 3u64 {
+                    FaultKind.RateLimit429 { retry_after_ms: 250u64.saturating_add(t.pick(2000u64)) }
+                } else if mode == 4u64 {
+                    FaultKind.MalformedJson { truncate_at: 1u64.saturating_add(t.pick(16u64)) }
+                } else {
+                    FaultKind.DuplicateResponse { count: 2u64.saturating_add(t.pick(3u64)) }
+                }
+
+                let obs_steps: Vec<ObservedStep> = Vec.with_capacity(n_steps)
+                let round_steps: Vec<ToolStep> = Vec.with_capacity(n_steps)
+                for i in 0u64..n_steps {
+                    let s = c.steps[i]
+                    if i == target {
+                        obs_steps.push(inject_fault(s, fault_kind))
+                        round_steps.push(ToolStep {
+                            step: s.step,
+                            call_id: s.call_id.clone(),
+                            tool: s.tool.clone(),
+                            args_json: s.args_json.clone(),
+                            response_json: s.response_json.clone(),
+                            expected_status: "fault",
+                            fault: fault_kind,
+                        })
+                    } else {
+                        obs_steps.push(inject_fault(s, FaultKind.Clean))
+                        round_steps.push(ToolStep {
+                            step: s.step,
+                            call_id: s.call_id.clone(),
+                            tool: s.tool.clone(),
+                            args_json: s.args_json.clone(),
+                            response_json: s.response_json.clone(),
+                            expected_status: "ok",
+                            fault: FaultKind.Clean,
+                        })
+                    }
+                }
+                let c_round = Cassette {
+                    version: c.version.clone(),
+                    cassette_id: c.cassette_id.clone(),
+                    seed: c.seed,
+                    steps: move round_steps,
+                }
+                let obs = ObservedTrace {
+                    cassette_id: c.cassette_id.clone(),
+                    steps: move obs_steps,
+                }
+                faults_injected = faults_injected.saturating_add(1u64)
+                let rec = replay_trace(c_round, obs)
+                let label = fault_kind_label(fault_kind)
+                if rec.verdict == "FAULT"
+                    && rec.faults_detected > 0u64
+                    && rec.fault_classes.contains(label)
+                {
+                    faults_caught = faults_caught.saturating_add(1u64)
+                }
+            }
+        }
+    }
+
+    let passed = faults_caught == faults_injected && clean_false_rejects == 0u64
+    FuzzReport {
+        version: SCHEMA_VERSION,
+        cassette_id: c.cassette_id.clone(),
+        passed: passed,
+        total_rounds: rounds,
+        faults_injected: faults_injected,
+        faults_caught: faults_caught,
+        clean_false_rejects: clean_false_rejects,
+        seed: seed,
+    }
+}

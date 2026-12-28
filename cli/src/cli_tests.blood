@@ -1,0 +1,225 @@
+namespace cli
+
+priv fn sample_cassette_json() -> str {
+    "{\"version\":\"blood-cassette/v1\",\"cassette_id\":\"cli-cas-1\",\"seed\":11,\"steps\":[{\"step\":0,\"call_id\":\"c0\",\"tool\":\"search\",\"args_json\":\"{\\\"q\\\":\\\"blood\\\"}\",\"response_json\":\"{\\\"ok\\\":true}\",\"expected_status\":\"ok\",\"fault\":\"Clean\"}]}"
+}
+
+priv fn clean_observed_json() -> str {
+    "{\"cassette_id\":\"cli-cas-1\",\"steps\":[{\"step\":0,\"call_id\":\"c0\",\"tool\":\"search\",\"args_json\":\"{\\\"q\\\":\\\"blood\\\"}\",\"response_json\":\"{\\\"ok\\\":true}\",\"status\":\"ok\",\"http_status\":200,\"latency_ms\":15,\"ack_received\":true,\"response_count\":1}]}"
+}
+
+priv fn fault_observed_json() -> str {
+    "{\"cassette_id\":\"cli-cas-1\",\"steps\":[{\"step\":0,\"call_id\":\"c0\",\"tool\":\"search\",\"args_json\":\"{\\\"q\\\":\\\"blood\\\"}\",\"response_json\":\"{\\\"ok\\\":true}\",\"status\":\"rate_limit_429\",\"http_status\":429,\"latency_ms\":500,\"ack_received\":true,\"response_count\":1}]}"
+}
+
+test "cli record builds canonical cassette with exit 0" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.TestControl.push_arg("record")
+        let inp = "{\"cassette_id\":\"rec-cli\",\"seed\":9,\"steps\":[{\"step\":0,\"call_id\":\"c0\",\"tool\":\"ping\",\"args_json\":\"{ \\\"b\\\": 2, \\\"a\\\": 1 }\",\"response_json\":\"{\\\"z\\\":0,\\\"y\\\":true}\",\"expected_status\":\"ok\",\"fault\":\"Clean\"}]}"
+        std.sys.Stdio.CaptureControl.feed_text(inp)
+        let code = run_cli()
+        assert code == 0u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("\"version\":\"blood-cassette/v1\"")
+        assert out.contains("\"cassette_id\":\"rec-cli\"")
+        assert out.contains("{\\\"a\\\":1,\\\"b\\\":2}")
+    }
+}
+
+test "cli replay returns 0 on clean trace and 1 on fault trace" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.TestControl.push_arg("replay")
+        let payload = "{\"cassette\":${sample_cassette_json()},\"observed\":${clean_observed_json()}}"
+        std.sys.Stdio.CaptureControl.feed_text(payload)
+        let code = run_cli()
+        assert code == 0u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("\"verdict\":\"PASS\"")
+        assert out.contains("\"faults_detected\":0")
+    }
+
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.TestControl.push_arg("replay")
+        let payload = "{\"cassette\":${sample_cassette_json()},\"observed\":${fault_observed_json()}}"
+        std.sys.Stdio.CaptureControl.feed_text(payload)
+        let code = run_cli()
+        assert code == 1u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("\"verdict\":\"FAULT\"")
+        assert out.contains("rate_limit_429")
+    }
+}
+
+test "cli diff and gate distinguish clean vs drifted traces" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.TestControl.push_arg("diff")
+        std.sys.Stdio.CaptureControl.feed_text("{\"cassette\":${sample_cassette_json()},\"observed\":${clean_observed_json()}}")
+        let code = run_cli()
+        assert code == 0u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("\"identical\":true")
+    }
+
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.TestControl.push_arg("diff")
+        let drifted = "{\"cassette_id\":\"cli-cas-1\",\"steps\":[{\"step\":0,\"call_id\":\"c0\",\"tool\":\"other_tool\",\"args_json\":\"{\\\"q\\\":\\\"blood\\\"}\",\"response_json\":\"{\\\"ok\\\":true}\",\"status\":\"ok\",\"http_status\":200,\"latency_ms\":15,\"ack_received\":true,\"response_count\":1}]}"
+        std.sys.Stdio.CaptureControl.feed_text("{\"cassette\":${sample_cassette_json()},\"observed\":${drifted}}")
+        let code = run_cli()
+        assert code == 1u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("\"identical\":false")
+        assert out.contains("tool_mismatch")
+    }
+
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.TestControl.push_arg("gate")
+        std.sys.Stdio.CaptureControl.feed_text("{\"cassette\":${sample_cassette_json()},\"observed\":${clean_observed_json()}}")
+        let code = run_cli()
+        assert code == 0u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("\"passed\":true")
+    }
+
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.TestControl.push_arg("gate")
+        std.sys.Stdio.CaptureControl.feed_text("{\"cassette\":${sample_cassette_json()},\"observed\":${fault_observed_json()}}")
+        let code = run_cli()
+        assert code == 1u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("\"passed\":false")
+    }
+}
+
+test "cli fuzz runs deterministic rounds and exits 0" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.TestControl.push_arg("fuzz")
+        std.sys.Stdio.CaptureControl.feed_text("{\"cassette\":${sample_cassette_json()},\"seed\":42,\"rounds\":12}")
+        let code = run_cli()
+        assert code == 0u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("\"passed\":true")
+        assert out.contains("\"faults_injected\":10")
+        assert out.contains("\"faults_caught\":10")
+        assert out.contains("\"clean_false_rejects\":0")
+    }
+}
+
+test "cli no-arg dispatches SessionRequest envelope on stdin" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let req = "{\"op\":\"gate\",\"cassette\":${sample_cassette_json()},\"observed\":${clean_observed_json()}}"
+        std.sys.Stdio.CaptureControl.feed_text(req)
+        let code = run_cli()
+        assert code == 0u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("\"passed\":true")
+    }
+
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let req = "{\"op\":\"unknown_op\"}"
+        std.sys.Stdio.CaptureControl.feed_text(req)
+        let code = run_cli()
+        assert code == 2u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("\"exit_code\":2")
+        assert out.contains("unknown op")
+    }
+}
+
+test "cli session handles multi-line requests error lines and trailing EOF line" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.TestControl.push_arg("--session")
+        let l1 = "{\"op\":\"record\",\"cassette_id\":\"s-rec\",\"seed\":1,\"steps\":[{\"step\":0,\"call_id\":\"c0\",\"tool\":\"t\",\"args_json\":\"{}\",\"response_json\":\"{}\",\"expected_status\":\"ok\",\"fault\":\"Clean\"}]}"
+        let l2 = "{\"op\":\"replay\",\"cassette\":${sample_cassette_json()},\"observed\":${clean_observed_json()}}"
+        let l3 = "{\"op\":\"replay\",\"op\":\"gate\"}"
+        let l4 = "{\"op\":\"gate\",\"cassette\":${sample_cassette_json()},\"observed\":${fault_observed_json()}}"
+        // Note: l4 intentionally omits trailing newline to verify clean EOF flush
+        let stream = "${l1}\n${l2}\n${l3}\n${l4}"
+        std.sys.Stdio.CaptureControl.feed_text(stream)
+        let code = run_cli()
+        assert code == 0u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        let lines = out.split("\n")
+        // Trailing newline produces 5th empty element after split
+        assert lines.len() == 5u64
+        assert lines[0u64].contains("\"ok\":true")
+        assert lines[0u64].contains("\"exit_code\":0")
+        assert lines[0u64].contains("\"cassette_id\":\"s-rec\"")
+
+        assert lines[1u64].contains("\"ok\":true")
+        assert lines[1u64].contains("\"verdict\":\"PASS\"")
+
+        assert lines[2u64].contains("\"ok\":false")
+        assert lines[2u64].contains("\"exit_code\":2")
+        assert lines[2u64].contains("duplicate JSON key")
+
+        assert lines[3u64].contains("\"ok\":false")
+        assert lines[3u64].contains("\"exit_code\":1")
+        assert lines[3u64].contains("\"passed\":false")
+    }
+}
+
+test "cli rejects unknown subcommands extra args and malformed json with exit 2" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.TestControl.push_arg("bogus")
+        let code = run_cli()
+        assert code == 2u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("\"exit_code\":2")
+        assert out.contains("unknown subcommand")
+    }
+
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.TestControl.push_arg("replay")
+        std.sys.Env.TestControl.push_arg("extra")
+        let code = run_cli()
+        assert code == 2u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("\"exit_code\":2")
+    }
+
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.TestControl.push_arg("replay")
+        std.sys.Stdio.CaptureControl.feed_text("{\"cassette\":NaN}")
+        let code = run_cli()
+        assert code == 2u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("\"ok\":false")
+        assert out.contains("\"exit_code\":2")
+    }
+
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.TestControl.push_arg("record")
+        std.sys.Stdio.CaptureControl.feed_text("{\"cassette_id\":\"x\",\"seed\":1,\"steps\":[],\"smuggled\":1}")
+        let code = run_cli()
+        assert code == 2u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("\"exit_code\":2")
+        assert out.contains("unknown RecordInput field")
+    }
+}
+
+test "cli rejects mismatched cassette_id with exit 2 and call_id mismatch with exit 1 order_mismatch" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.TestControl.push_arg("replay")
+        let mismatched_obs = "{\"cassette_id\":\"other-cassette\",\"steps\":[{\"step\":0,\"call_id\":\"c0\",\"tool\":\"search\",\"args_json\":\"{\\\"q\\\":\\\"blood\\\"}\",\"response_json\":\"{\\\"ok\\\":true}\",\"status\":\"ok\",\"http_status\":200,\"latency_ms\":15,\"ack_received\":true,\"response_count\":1}]}"
+        std.sys.Stdio.CaptureControl.feed_text("{\"cassette\":${sample_cassette_json()},\"observed\":${mismatched_obs}}")
+        let code = run_cli()
+        assert code == 2u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("\"ok\":false")
+        assert out.contains("\"exit_code\":2")
+        assert out.contains("observed.cassette_id does not match cassette.cassette_id")
+    }
+
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.TestControl.push_arg("replay")
+        let bad_call_id_obs = "{\"cassette_id\":\"cli-cas-1\",\"steps\":[{\"step\":0,\"call_id\":\"wrong-call-id\",\"tool\":\"search\",\"args_json\":\"{\\\"q\\\":\\\"blood\\\"}\",\"response_json\":\"{\\\"ok\\\":true}\",\"status\":\"ok\",\"http_status\":200,\"latency_ms\":15,\"ack_received\":true,\"response_count\":1}]}"
+        std.sys.Stdio.CaptureControl.feed_text("{\"cassette\":${sample_cassette_json()},\"observed\":${bad_call_id_obs}}")
+        let code = run_cli()
+        assert code == 1u8
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("\"verdict\":\"FAIL\"")
+        assert out.contains("order_mismatch")
+        assert out.contains("expected call_id c0, got wrong-call-id")
+    }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "blood-cassette",
+  "displayName": "Blood Cassette",
+  "version": "0.1.0",
+  "description": "Deterministic AI agent eval, cassette replay, and 5-class fault-injection harness.",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/lestercrafton/blood-cassette",
+  "suggestedPrompts": [
+    "Replay this agent tool-call trace against its expected cassette and report any drift or faults",
+    "Diff expected vs observed AI agent tool calls for argument or ordering mismatches",
+    "Run a CI regression gate check on this observed agent trace"
+  ]
+}

@@ -1,0 +1,504 @@
+namespace core
+
+priv fn sample_step(idx: u64, call_id: str, tool: str, args_json: str, response_json: str) -> ToolStep {
+    ToolStep {
+        step: idx,
+        call_id: call_id.clone(),
+        tool: tool.clone(),
+        args_json: args_json.clone(),
+        response_json: response_json.clone(),
+        expected_status: "ok",
+        fault: FaultKind.Clean,
+    }
+}
+
+priv fn sample_cassette() -> Cassette {
+    let steps: Vec<ToolStep> = Vec.new()
+    steps.push(sample_step(0u64, "c-0", "search_docs", "{\"q\":\"blood\",\"limit\":5}", "{\"hits\":[\"a\",\"b\"]}"))
+    steps.push(sample_step(1u64, "c-1", "read_file", "{\"path\":\"SPEC.md\"}", "{\"ok\":true,\"lines\":42}"))
+    steps.push(sample_step(2u64, "c-2", "summarize", "{\"max_tokens\":128}", "{\"summary\":\"done\"}"))
+    Cassette {
+        version: SCHEMA_VERSION,
+        cassette_id: "cas-sample",
+        seed: 7u64,
+        steps: move steps,
+    }
+}
+
+test "canonicalize_json_bytes normalizes keys whitespace and escapes" {
+    let raw = "{ \"z\": 1, \"a\": { \"d\": true, \"c\": \"\\u0061\" }, \"b\": [ 3, 2, 1 ] }"
+    let canon = canonicalize_json_str(raw)?
+    assert canon == "{\"a\":{\"c\":\"a\",\"d\":true},\"b\":[3,2,1],\"z\":1}"
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("stale")
+    let raw_bytes = std.bytes.of_str("{\"b\":2,\"a\":1}")
+    canonicalize_json_into(raw_bytes.view_of(), mut buf)?
+    let reused = buf.to_str()?
+    assert reused == "{\"a\":1,\"b\":2}"
+}
+
+test "json_guard rejects duplicate keys including escaped and nested" {
+    let dup_top = "{\"a\":1,\"a\":2}"
+    let r1 = try { validate_json_strict(std.bytes.of_str(dup_top).view_of())? }
+    assert r1.is_err()
+
+    let dup_escaped = "{\"a\":1,\"\\u0061\":2}"
+    let r2 = try { validate_json_strict(std.bytes.of_str(dup_escaped).view_of())? }
+    assert r2.is_err()
+
+    let dup_nested = "{\"outer\":{\"x\":1,\"inner\":[{\"k\":1,\"\\u006b\":2}]}}"
+    let r3 = try { validate_json_strict(std.bytes.of_str(dup_nested).view_of())? }
+    assert r3.is_err()
+}
+
+test "json_guard rejects NaN Infinity trailing tokens truncated and unknown fields" {
+    let nan_json = "{\"x\":NaN}"
+    assert (try { validate_json_strict(std.bytes.of_str(nan_json).view_of())? }).is_err()
+
+    let inf_json = "{\"x\":Infinity}"
+    assert (try { validate_json_strict(std.bytes.of_str(inf_json).view_of())? }).is_err()
+
+    let trailing = "{\"a\":1} {\"b\":2}"
+    assert (try { validate_json_strict(std.bytes.of_str(trailing).view_of())? }).is_err()
+
+    let truncated = "{\"a\":[1,2"
+    assert (try { validate_json_strict(std.bytes.of_str(truncated).view_of())? }).is_err()
+
+    let empty = "   "
+    assert (try { validate_json_strict(std.bytes.of_str(empty).view_of())? }).is_err()
+
+    let unknown_rec = "{\"cassette_id\":\"c1\",\"seed\":1,\"steps\":[],\"extra\":99}"
+    assert (try { validate_and_decode_record_input(std.bytes.of_str(unknown_rec).view_of())? }).is_err()
+
+    let unknown_fault = "{\"cassette_id\":\"c1\",\"seed\":1,\"steps\":[{\"step\":0,\"call_id\":\"c0\",\"tool\":\"t\",\"args_json\":\"{}\",\"response_json\":\"{}\",\"expected_status\":\"ok\",\"fault\":{\"Timeout\":{\"timeout_ms\":10,\"smuggled\":1}}}]}"
+    assert (try { validate_and_decode_record_input(std.bytes.of_str(unknown_fault).view_of())? }).is_err()
+
+    let bad_ver = "{\"version\":\"blood-cassette/v99\",\"cassette_id\":\"c1\",\"seed\":1,\"steps\":[]}"
+    assert (try { validate_and_decode_cassette(std.bytes.of_str(bad_ver).view_of())? }).is_err()
+}
+
+test "record_cassette canonicalizes step args and responses" {
+    let rec_json = "{\"cassette_id\":\"rec-1\",\"seed\":42,\"steps\":[{\"step\":0,\"call_id\":\"c0\",\"tool\":\"fetch\",\"args_json\":\"{ \\\"b\\\": 2, \\\"a\\\": 1 }\",\"response_json\":\"{\\\"y\\\":\\\"\\u006f\\u006b\\\",\\\"x\\\":true}\",\"expected_status\":\"ok\",\"fault\":\"Clean\"}]}"
+    let c = record_cassette(std.bytes.of_str(rec_json).view_of())?
+    assert c.version == SCHEMA_VERSION
+    assert c.cassette_id == "rec-1"
+    assert c.steps.len() == 1u64
+    assert c.steps[0u64].args_json == "{\"a\":1,\"b\":2}"
+    assert c.steps[0u64].response_json == "{\"x\":true,\"y\":\"ok\"}"
+}
+
+test "session_request accepts valid envelope with null optionals and rejects unknown fields" {
+    let ok_req = "{\"op\":\"record\",\"cassette_id\":\"s1\",\"seed\":1,\"steps\":[],\"cassette\":null,\"observed\":null,\"rounds\":null}"
+    let req = validate_and_decode_session_request(std.bytes.of_str(ok_req).view_of())?
+    assert req.op == "record"
+    assert req.cassette.is_none()
+
+    let bad_req = "{\"op\":\"record\",\"smuggled\":123}"
+    assert (try { validate_and_decode_session_request(std.bytes.of_str(bad_req).view_of())? }).is_err()
+}
+
+test "clean replay passes with zero diffs even when observed json formatting differs" {
+    let c = sample_cassette()
+    let obs = build_clean_observed(c)
+    // Perturb key ordering and whitespace in observed args/response (semantically identical)
+    let altered = ObservedStep {
+        step: obs.steps[0u64].step,
+        call_id: obs.steps[0u64].call_id.clone(),
+        tool: obs.steps[0u64].tool.clone(),
+        args_json: "{ \"limit\": 5, \"q\": \"\\u0062lood\" }",
+        response_json: "{ \"hits\": [ \"a\", \"b\" ] }",
+        status: "ok",
+        http_status: 200u64,
+        latency_ms: 12u64,
+        ack_received: true,
+        response_count: 1u64,
+    }
+    let steps: Vec<ObservedStep> = Vec.new()
+    steps.push(move altered)
+    steps.push(obs.steps[1u64].clone())
+    steps.push(obs.steps[2u64].clone())
+    let obs2 = ObservedTrace { cassette_id: c.cassette_id.clone(), steps: move steps }
+
+    let rec = replay_trace(c, obs2)
+    assert rec.verdict == "PASS"
+    assert rec.expected_steps == 3u64
+    assert rec.consumed_steps == 3u64
+    assert rec.faults_detected == 0u64
+    assert rec.diffs.is_empty()
+
+    let gate = gate_trace(sample_cassette(), build_clean_observed(sample_cassette()))
+    assert gate.passed
+}
+
+test "all 5 fault classes are detected with exact fault labels" {
+    let base = sample_cassette()
+
+    // 1. LostAck
+    let obs1 = build_clean_observed(base)
+    let s1 = inject_fault(base.steps[0u64], FaultKind.LostAck)
+    let steps1: Vec<ObservedStep> = Vec.new()
+    steps1.push(move s1)
+    steps1.push(obs1.steps[1u64].clone())
+    steps1.push(obs1.steps[2u64].clone())
+    let r1 = replay_trace(base, ObservedTrace { cassette_id: "cas-sample", steps: move steps1 })
+    assert r1.verdict == "FAULT"
+    assert r1.fault_classes.contains("lost_ack")
+
+    // 2. Timeout
+    let obs2 = build_clean_observed(base)
+    let s2 = inject_fault(base.steps[1u64], FaultKind.Timeout { timeout_ms: 500u64 })
+    let steps2: Vec<ObservedStep> = Vec.new()
+    steps2.push(obs2.steps[0u64].clone())
+    steps2.push(move s2)
+    steps2.push(obs2.steps[2u64].clone())
+    let r2 = replay_trace(base, ObservedTrace { cassette_id: "cas-sample", steps: move steps2 })
+    assert r2.verdict == "FAULT"
+    assert r2.fault_classes.contains("timeout")
+
+    // 3. RateLimit429
+    let obs3 = build_clean_observed(base)
+    let s3 = inject_fault(base.steps[1u64], FaultKind.RateLimit429 { retry_after_ms: 1000u64 })
+    let steps3: Vec<ObservedStep> = Vec.new()
+    steps3.push(obs3.steps[0u64].clone())
+    steps3.push(move s3)
+    steps3.push(obs3.steps[2u64].clone())
+    let r3 = replay_trace(base, ObservedTrace { cassette_id: "cas-sample", steps: move steps3 })
+    assert r3.verdict == "FAULT"
+    assert r3.fault_classes.contains("rate_limit_429")
+
+    // 4. MalformedJson (truncated response AND NaN inside valid-status response)
+    let obs4 = build_clean_observed(base)
+    let s4 = inject_fault(base.steps[2u64], FaultKind.MalformedJson { truncate_at: 4u64 })
+    let steps4: Vec<ObservedStep> = Vec.new()
+    steps4.push(obs4.steps[0u64].clone())
+    steps4.push(obs4.steps[1u64].clone())
+    steps4.push(move s4)
+    let r4 = replay_trace(base, ObservedTrace { cassette_id: "cas-sample", steps: move steps4 })
+    assert r4.verdict == "FAULT"
+    assert r4.fault_classes.contains("malformed_json")
+
+    let silent_bad_json = ObservedStep {
+        step: 2u64,
+        call_id: "c-2",
+        tool: "summarize",
+        args_json: "{\"max_tokens\":128}",
+        response_json: "{\"summary\":NaN}",
+        status: "ok",
+        http_status: 200u64,
+        latency_ms: 10u64,
+        ack_received: true,
+        response_count: 1u64,
+    }
+    let steps4b: Vec<ObservedStep> = Vec.new()
+    steps4b.push(obs4.steps[0u64].clone())
+    steps4b.push(obs4.steps[1u64].clone())
+    steps4b.push(move silent_bad_json)
+    let r4b = replay_trace(base, ObservedTrace { cassette_id: "cas-sample", steps: move steps4b })
+    assert r4b.verdict == "FAULT"
+    assert r4b.fault_classes.contains("malformed_json")
+
+    // 5. DuplicateResponse (both response_count > 1 and repeated call_id)
+    let obs5 = build_clean_observed(base)
+    let s5 = inject_fault(base.steps[0u64], FaultKind.DuplicateResponse { count: 2u64 })
+    let steps5: Vec<ObservedStep> = Vec.new()
+    steps5.push(move s5)
+    steps5.push(obs5.steps[1u64].clone())
+    steps5.push(obs5.steps[2u64].clone())
+    let r5 = replay_trace(base, ObservedTrace { cassette_id: "cas-sample", steps: move steps5 })
+    assert r5.verdict == "FAULT"
+    assert r5.fault_classes.contains("duplicate_response")
+
+    let repeated_call_id = ObservedStep {
+        step: 1u64,
+        call_id: "c-0",
+        tool: "read_file",
+        args_json: "{\"path\":\"SPEC.md\"}",
+        response_json: "{\"ok\":true,\"lines\":42}",
+        status: "ok",
+        http_status: 200u64,
+        latency_ms: 10u64,
+        ack_received: true,
+        response_count: 1u64,
+    }
+    let steps5b: Vec<ObservedStep> = Vec.new()
+    steps5b.push(obs5.steps[0u64].clone())
+    steps5b.push(move repeated_call_id)
+    steps5b.push(obs5.steps[2u64].clone())
+    let r5b = replay_trace(base, ObservedTrace { cassette_id: "cas-sample", steps: move steps5b })
+    assert r5b.verdict == "FAULT"
+    assert r5b.fault_classes.contains("duplicate_response")
+}
+
+test "early abort and extra steps produce deterministic diffs" {
+    let base = sample_cassette()
+    let obs = build_clean_observed(base)
+
+    // Short trace (early abort at step 2)
+    let short_steps: Vec<ObservedStep> = Vec.new()
+    short_steps.push(obs.steps[0u64].clone())
+    short_steps.push(obs.steps[1u64].clone())
+    let r_short = replay_trace(base, ObservedTrace { cassette_id: "cas-sample", steps: move short_steps })
+    assert r_short.verdict == "FAIL"
+    assert r_short.expected_steps == 3u64
+    assert r_short.consumed_steps == 2u64
+    assert r_short.diffs.len() == 1u64
+    assert r_short.diffs[0u64].kind == "missing_step"
+
+    // Extra step
+    let long_steps: Vec<ObservedStep> = Vec.new()
+    long_steps.push(obs.steps[0u64].clone())
+    long_steps.push(obs.steps[1u64].clone())
+    long_steps.push(obs.steps[2u64].clone())
+    long_steps.push(ObservedStep {
+        step: 3u64,
+        call_id: "c-extra",
+        tool: "noop",
+        args_json: "{}",
+        response_json: "{}",
+        status: "ok",
+        http_status: 200u64,
+        latency_ms: 10u64,
+        ack_received: true,
+        response_count: 1u64,
+    })
+    let r_long = replay_trace(base, ObservedTrace { cassette_id: "cas-sample", steps: move long_steps })
+    assert r_long.verdict == "FAIL"
+    assert r_long.diffs.len() == 1u64
+    assert r_long.diffs[0u64].kind == "extra_step"
+
+    let dr = diff_report(base, ObservedTrace { cassette_id: "cas-sample", steps: Vec.new() })
+    assert !dr.identical
+    assert dr.diffs.len() == 3u64
+}
+
+test "regression call_id mismatch emits order_mismatch and FAIL" {
+    let base = sample_cassette()
+    let obs = build_clean_observed(base)
+    let wrong_cid = ObservedStep {
+        step: obs.steps[0u64].step,
+        call_id: "wrong-call-id",
+        tool: obs.steps[0u64].tool.clone(),
+        args_json: obs.steps[0u64].args_json.clone(),
+        response_json: obs.steps[0u64].response_json.clone(),
+        status: "ok",
+        http_status: 200u64,
+        latency_ms: 10u64,
+        ack_received: true,
+        response_count: 1u64,
+    }
+    let steps: Vec<ObservedStep> = Vec.new()
+    steps.push(move wrong_cid)
+    steps.push(obs.steps[1u64].clone())
+    steps.push(obs.steps[2u64].clone())
+    let rec = replay_trace(base, ObservedTrace { cassette_id: "cas-sample", steps: move steps })
+    assert rec.verdict == "FAIL"
+    assert rec.faults_detected == 0u64
+    assert rec.diffs.len() == 1u64
+    assert rec.diffs[0u64].kind == "order_mismatch"
+    assert rec.diffs[0u64].detail.contains("expected call_id c-0, got wrong-call-id")
+}
+
+test "regression extra trailing duplicate_response increments faults_detected" {
+    let base = sample_cassette()
+    let obs = build_clean_observed(base)
+    let steps: Vec<ObservedStep> = Vec.new()
+    steps.push(obs.steps[0u64].clone())
+    steps.push(obs.steps[1u64].clone())
+    steps.push(obs.steps[2u64].clone())
+    steps.push(obs.steps[2u64].clone())
+    let dup_trace = ObservedTrace { cassette_id: "cas-sample", steps: move steps }
+
+    let rec = replay_trace(base, dup_trace)
+    assert rec.verdict == "FAULT"
+    assert rec.faults_detected >= 1u64
+    assert rec.faults_detected == 1u64
+    assert rec.fault_classes.contains("duplicate_response")
+    assert rec.diffs.len() == 1u64
+    assert rec.diffs[0u64].kind == "duplicate_response"
+
+    let gate = gate_trace(base, dup_trace)
+    assert !gate.passed
+    assert gate.verdict == "FAULT"
+    assert gate.faults_detected >= 1u64
+}
+
+test "regression mismatched observed cassette_id is rejected at decode and engine" {
+    let base = sample_cassette()
+    let obs_clean = build_clean_observed(base)
+    let obs_bad_id = ObservedTrace {
+        cassette_id: "other-cassette-id",
+        steps: obs_clean.steps,
+    }
+
+    let pair_json = std.json.encode(TracePairInput {
+        cassette: base.clone(),
+        observed: obs_bad_id.clone(),
+    })
+    let pair_res = try { validate_and_decode_trace_pair(std.bytes.of_str(pair_json).view_of())? }
+    assert pair_res.is_err()
+
+    let sess_json = std.json.encode(SessionRequest {
+        op: "gate",
+        cassette_id: .None,
+        seed: .None,
+        steps: .None,
+        cassette: .Some(base.clone()),
+        observed: .Some(obs_bad_id.clone()),
+        rounds: .None,
+    })
+    let sess_res = try { validate_and_decode_session_request(std.bytes.of_str(sess_json).view_of())? }
+    assert sess_res.is_err()
+
+    let rec = replay_trace(base, obs_bad_id)
+    assert rec.verdict == "FAIL"
+    assert !rec.diffs.is_empty()
+    assert rec.diffs[0u64].kind == "order_mismatch"
+    assert rec.diffs[0u64].detail.contains("observed.cassette_id does not match cassette.cassette_id")
+
+    let diffs = diff_traces(base, obs_bad_id)
+    assert !diffs.is_empty()
+    assert diffs[0u64].kind == "order_mismatch"
+
+    let gate = gate_trace(base, obs_bad_id)
+    assert !gate.passed
+}
+
+test "fuzz_cassette catches 100 percent of injected faults with zero clean false rejects" {
+    let base = sample_cassette()
+    let rep = fuzz_cassette(base, 12345u64, 30u64)
+    assert rep.passed
+    assert rep.total_rounds == 30u64
+    assert rep.faults_injected == 25u64
+    assert rep.faults_caught == 25u64
+    assert rep.clean_false_rejects == 0u64
+}
+
+test "prop clean round-trip replay passes across arbitrary step counts" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let count = 1u64 + t.pick(8u64)
+    let steps: Vec<ToolStep> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let v = t.pick(1000u64)
+        let args = "{ \"idx\": ${i}, \"val\": ${v} }"
+        let resp = "{ \"result\": ${v}, \"ok\": true }"
+        steps.push(sample_step(i, "call-${seed}-${i}", "tool_${i}", args, resp))
+    }
+    let rec_inp = RecordInput {
+        cassette_id: "prop-clean-${seed}",
+        seed: seed,
+        steps: move steps,
+    }
+    let raw = std.json.encode(rec_inp)
+    let c = record_cassette(std.bytes.of_str(raw).view_of())?
+    let obs = build_clean_observed(c)
+    let rec = replay_trace(c, obs)
+    assert rec.verdict == "PASS"
+    assert rec.consumed_steps == count
+    assert rec.expected_steps == count
+    assert rec.faults_detected == 0u64
+    assert rec.diffs.is_empty()
+}
+
+test "prop all 5 fault classes always caught without false clean rejection" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let count = 2u64 + t.pick(6u64)
+    let steps: Vec<ToolStep> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let v = t.pick(500u64)
+        steps.push(sample_step(i, "fc-${seed}-${i}", "op_${i}", "{\"n\":${v}}", "{\"data\":\"payload_${v}\",\"ok\":true}"))
+    }
+    let c = Cassette {
+        version: SCHEMA_VERSION,
+        cassette_id: "prop-fault-${seed}",
+        seed: seed,
+        steps: move steps,
+    }
+    let f_rep = fuzz_cassette(c, seed, 12u64)
+    assert f_rep.passed
+    assert f_rep.faults_caught == f_rep.faults_injected
+    assert f_rep.clean_false_rejects == 0u64
+}
+
+test "prop perturbations in order tool args response or call_id are always rejected" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let count = 2u64 + t.pick(5u64)
+    let steps: Vec<ToolStep> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let v = t.pick(900u64)
+        steps.push(sample_step(i, "p-${seed}-${i}", "tool_${i}", "{\"k\":${v}}", "{\"r\":${v}}"))
+    }
+    let c = Cassette {
+        version: SCHEMA_VERSION,
+        cassette_id: "prop-perturb-${seed}",
+        seed: seed,
+        steps: move steps,
+    }
+    let obs = build_clean_observed(c)
+    let mode = t.pick(4u64)
+    let target = t.pick(count)
+    let mut_steps: Vec<ObservedStep> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let base_obs = obs.steps[i]
+        if i == target {
+            if mode == 0u64 {
+                mut_steps.push(ObservedStep {
+                    step: base_obs.step + 1u64,
+                    call_id: base_obs.call_id.clone(),
+                    tool: base_obs.tool.clone(),
+                    args_json: base_obs.args_json.clone(),
+                    response_json: base_obs.response_json.clone(),
+                    status: base_obs.status.clone(),
+                    http_status: base_obs.http_status,
+                    latency_ms: base_obs.latency_ms,
+                    ack_received: base_obs.ack_received,
+                    response_count: base_obs.response_count,
+                })
+            } else if mode == 1u64 {
+                mut_steps.push(ObservedStep {
+                    step: base_obs.step,
+                    call_id: base_obs.call_id.clone(),
+                    tool: "mutated_tool",
+                    args_json: base_obs.args_json.clone(),
+                    response_json: base_obs.response_json.clone(),
+                    status: base_obs.status.clone(),
+                    http_status: base_obs.http_status,
+                    latency_ms: base_obs.latency_ms,
+                    ack_received: base_obs.ack_received,
+                    response_count: base_obs.response_count,
+                })
+            } else if mode == 2u64 {
+                mut_steps.push(ObservedStep {
+                    step: base_obs.step,
+                    call_id: base_obs.call_id.clone(),
+                    tool: base_obs.tool.clone(),
+                    args_json: "{\"k\":999999}",
+                    response_json: base_obs.response_json.clone(),
+                    status: base_obs.status.clone(),
+                    http_status: base_obs.http_status,
+                    latency_ms: base_obs.latency_ms,
+                    ack_received: base_obs.ack_received,
+                    response_count: base_obs.response_count,
+                })
+            } else {
+                mut_steps.push(ObservedStep {
+                    step: base_obs.step,
+                    call_id: base_obs.call_id.clone(),
+                    tool: base_obs.tool.clone(),
+                    args_json: base_obs.args_json.clone(),
+                    response_json: "{\"r\":999999}",
+                    status: base_obs.status.clone(),
+                    http_status: base_obs.http_status,
+                    latency_ms: base_obs.latency_ms,
+                    ack_received: base_obs.ack_received,
+                    response_count: base_obs.response_count,
+                })
+            }
+        } else {
+            mut_steps.push(base_obs.clone())
+        }
+    }
+    let gate = gate_trace(c, ObservedTrace { cassette_id: "prop-perturb-${seed}", steps: move mut_steps })
+    assert !gate.passed
+    assert !gate.diffs.is_empty()
+}

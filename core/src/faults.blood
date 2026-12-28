@@ -1,0 +1,160 @@
+namespace core
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 30000u64
+
+pub fn detect_fault(expected_fault: FaultKind, actual: ObservedStep, seen_call_ids: Vec<str>) -> Option<str> {
+    if !actual.ack_received || actual.status == "lost_ack" {
+        return .Some("lost_ack")
+    }
+    let timeout_threshold = match expected_fault {
+        .Timeout { timeout_ms } => timeout_ms,
+        _ => DEFAULT_TIMEOUT_MS,
+    }
+    if actual.status == "timeout"
+        || actual.http_status == 504u64
+        || actual.latency_ms > timeout_threshold
+        || actual.latency_ms > DEFAULT_TIMEOUT_MS
+    {
+        return .Some("timeout")
+    }
+    if actual.http_status == 429u64 || actual.status == "rate_limit_429" {
+        return .Some("rate_limit_429")
+    }
+    if actual.status == "malformed_json" {
+        return .Some("malformed_json")
+    }
+    let resp_bytes = std.bytes.of_str(actual.response_json)
+    let resp_valid = try {
+        validate_json_strict(resp_bytes.view_of())?
+        true
+    } catch {
+        CassetteError.InvalidJson { .. }
+        | CassetteError.UnsupportedVersion { .. }
+        | CassetteError.ValidationFailed { .. }
+        | CassetteError.Overflow { .. } => false,
+    }
+    if !resp_valid {
+        return .Some("malformed_json")
+    }
+    if actual.response_count > 1u64
+        || actual.status == "duplicate_response"
+        || seen_call_ids.contains(actual.call_id)
+    {
+        return .Some("duplicate_response")
+    }
+    .None
+}
+
+pub fn inject_fault(step: ToolStep, kind: FaultKind) -> ObservedStep {
+    match kind {
+        .Clean => ObservedStep {
+            step: step.step,
+            call_id: step.call_id.clone(),
+            tool: step.tool.clone(),
+            args_json: step.args_json.clone(),
+            response_json: step.response_json.clone(),
+            status: "ok",
+            http_status: 200u64,
+            latency_ms: 25u64,
+            ack_received: true,
+            response_count: 1u64,
+        },
+        .LostAck => ObservedStep {
+            step: step.step,
+            call_id: step.call_id.clone(),
+            tool: step.tool.clone(),
+            args_json: step.args_json.clone(),
+            response_json: step.response_json.clone(),
+            status: "lost_ack",
+            http_status: 0u64,
+            latency_ms: 0u64,
+            ack_received: false,
+            response_count: 1u64,
+        },
+        .Timeout { timeout_ms } => ObservedStep {
+            step: step.step,
+            call_id: step.call_id.clone(),
+            tool: step.tool.clone(),
+            args_json: step.args_json.clone(),
+            response_json: step.response_json.clone(),
+            status: "timeout",
+            http_status: 504u64,
+            latency_ms: timeout_ms.saturating_add(500u64),
+            ack_received: true,
+            response_count: 1u64,
+        },
+        .RateLimit429 { retry_after_ms } => ObservedStep {
+            step: step.step,
+            call_id: step.call_id.clone(),
+            tool: step.tool.clone(),
+            args_json: step.args_json.clone(),
+            response_json: step.response_json.clone(),
+            status: "rate_limit_429",
+            http_status: 429u64,
+            latency_ms: retry_after_ms,
+            ack_received: true,
+            response_count: 1u64,
+        },
+        .MalformedJson { truncate_at } => {
+            let raw_resp = step.response_json
+            let n = raw_resp.len()
+            let truncated = if n > 1u64 {
+                let raw_cut = if truncate_at > 0u64 && truncate_at < n {
+                    truncate_at
+                } else {
+                    n / 2u64
+                }
+                let safe_cut = raw_resp.floor_char_boundary(raw_cut)
+                if safe_cut > 0u64 {
+                    raw_resp[0u64..safe_cut].clone()
+                } else {
+                    "{\"truncated\":"
+                }
+            } else {
+                "{\"truncated\":"
+            }
+            let check_bytes = std.bytes.of_str(truncated)
+            let still_valid = try {
+                validate_json_strict(check_bytes.view_of())?
+                true
+            } catch {
+                CassetteError.InvalidJson { .. }
+                | CassetteError.UnsupportedVersion { .. }
+                | CassetteError.ValidationFailed { .. }
+                | CassetteError.Overflow { .. } => false,
+            }
+            let final_resp = if still_valid {
+                "{\"truncated\":"
+            } else {
+                truncated
+            }
+            ObservedStep {
+                step: step.step,
+                call_id: step.call_id.clone(),
+                tool: step.tool.clone(),
+                args_json: step.args_json.clone(),
+                response_json: final_resp,
+                status: "malformed_json",
+                http_status: 200u64,
+                latency_ms: 25u64,
+                ack_received: true,
+                response_count: 1u64,
+            }
+        },
+        .DuplicateResponse { count } => {
+            let dup_count = if count > 1u64 { count } else { 2u64 }
+            ObservedStep {
+                step: step.step,
+                call_id: step.call_id.clone(),
+                tool: step.tool.clone(),
+                args_json: step.args_json.clone(),
+                response_json: step.response_json.clone(),
+                status: "duplicate_response",
+                http_status: 200u64,
+                latency_ms: 25u64,
+                ack_received: true,
+                response_count: dup_count,
+            }
+        },
+    }
+}

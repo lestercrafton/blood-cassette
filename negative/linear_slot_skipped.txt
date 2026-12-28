@@ -1,0 +1,8 @@
+namespace neg
+
+pub fn skipped_slot(c: core.Cassette) -> u64 {
+    let (permit, slots) = core.open_replay(c)
+    let count = core.ReplayPermit.total(permit)
+    let _ = slots
+    count
+}
