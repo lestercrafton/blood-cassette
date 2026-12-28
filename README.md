@@ -1,5 +1,7 @@
 # `blood-cassette`
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-lestercrafton-blood-cassette-6fdd6f3c/badge.svg)](https://www.tensorblock.co/mcp/servers/github-lestercrafton-blood-cassette-6fdd6f3c)
+
 Deterministic AI agent eval, cassette replay, and 5-class fault-injection harness written in Anomaly's [Blood](https://github.com/anomalyco/blood) programming language (`v0.0.21` with `0.0.25`-compatible idioms), dual-licensed under **MIT OR Apache-2.0**.
 
 > **Status**: Experimental / Pre-alpha (built on Blood `0.0.21`). Verified offline on `macOS 15.8.2` (`arm64`) with deterministic synthetic workloads.
