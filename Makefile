@@ -5,11 +5,11 @@ export PYTHONDONTWRITEBYTECODE := 1
 BLOOD ?= /Users/lestercrafton/.blood/bin/blood
 PYTHON ?= python3
 
-.PHONY: all verify check lint test test-props build negative wasm-check bench recount mcp-test agensi-test clean
+.PHONY: all verify check lint test test-props build negative wasm-check bench recount bench-accepted recount-accepted mcp-test agensi-test clean
 
 all: verify
 
-verify: check lint test test-props build negative wasm-check recount mcp-test agensi-test
+verify: check lint test test-props build negative wasm-check recount recount-accepted mcp-test agensi-test
 
 check:
 	$(BLOOD) --json check
@@ -42,6 +42,12 @@ bench: build
 
 recount:
 	$(PYTHON) -I bench/recount.py
+
+bench-accepted: build
+	$(PYTHON) -I bench/run_accepted_benchmarks.py
+
+recount-accepted:
+	$(PYTHON) -I bench/recount_accepted.py
 
 mcp-test: build
 	$(PYTHON) -I bench/test_mcp.py

@@ -59,18 +59,24 @@ Measured with identical Python harness (`3 trials x 500 traces`, 5 warmup traces
 
 ---
 
-## Step 4: 3-Trial Interleaved Head-to-Head Summary (`bench/recount.py`)
+## Step 4: 3-Trial Interleaved Head-to-Head Summary (`v0.2.0`, `bench/recount.py`)
 
-Reproduced offline from `bench/results/trial_{1,2,3}.csv` via `python3 -I bench/recount.py`:
+Reproduced offline from `bench/results/trial_{1,2,3}.csv` via `python3 -I bench/recount.py` after the `v0.2.0` single-pass JSON guard, RFC 8785 JCS (UTF-16 key order + ECMAScript number formatting), and 128-level nesting depth parity upgrade:
 
 | Runner | Med-of-Med (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Throughput (traces/s) | Avg Cassette (B) |
 |---|---:|---:|---:|---:|---:|---:|
-| `blood_session` | `0.0376` | `0.0376` | `0.0549` | `0.0597` | `21,428.5` | `1863.5` |
-| `blood_oneshot` | `1.9556` | `1.9556` | `2.4875` | `2.7685` | `478.0` | `1863.5` |
-| `node_session` | `0.0972` | `0.0972` | `0.1584` | `0.2380` | `8,913.3` | `1863.5` |
-| `node_oneshot` | `57.8248` | `57.8248` | `63.3243` | `68.0170` | `16.9` | `1863.5` |
-| `python_session` | `0.1327` | `0.1327` | `0.2070` | `0.2277` | `6,910.9` | `1863.5` |
-| `python_oneshot` | `22.6786` | `22.6786` | `25.0939` | `26.8330` | `43.5` | `1863.5` |
+| `blood_session` | `0.0380` | `0.0380` | `0.0552` | `0.0611` | `21,297.0` | `1863.5` |
+| `blood_oneshot` | `2.3854` | `2.3854` | `3.1954` | `3.4891` | `393.0` | `1863.5` |
+| `node_session` | `0.0995` | `0.0995` | `0.1704` | `0.2301` | `8,482.4` | `1863.5` |
+| `node_oneshot` | `61.2421` | `61.2421` | `66.2869` | `91.2487` | `15.9` | `1863.5` |
+| `python_session` | `0.2758` | `0.2758` | `0.4380` | `0.4654` | `3,389.9` | `1863.5` |
+| `python_oneshot` | `25.5381` | `25.5381` | `28.6014` | `29.5248` | `38.6` | `1863.5` |
+
+### `v0.2.0` Single-Pass + RFC 8785 JCS Notes
+- Removed the redundant `check_single_doc(raw)` pre-pass from `validate_json_strict`, `canonicalize_json_into`, and `canonicalize_json_bytes`, verifying EOF via `cur.at_end()` after the single cursor walk (lifting `twitter.json` strict validation from `314.9` to **`372.2 MB/s`**).
+- Added allocation-free UTF-16 code-unit key comparison (`cmp_utf16_keys`) and ECMAScript §7.1.12.1 number serialization (`push_jcs_number` with a 15-digit safe-integer fast path), reaching **`6/6` byte-exact RFC 8785 JCS** and **`22/22` ES6 boundary float parity vs V8**.
+- Added matching 128-level nesting depth checks in `cassette_verify.py`, `mcp_stdio.py`, `bench/baseline.py`, and `bench/baseline.mjs`, achieving **`340/340` (`100.00%`)** decision parity across `nst/JSONTestSuite` among Blood, Skill, and MCP.
+- Pure-Python RFC 8785 serialization + depth walk slowed `python_session` from `0.1327 ms` (`6,910.9/s`) to `0.2758 ms` (`3,389.9/s`), widening `blood_session`'s lead to **7.26× faster median** (**6.28× throughput**) over Python and **2.62× faster median** over Node (`0.0995 ms`, `8,482.4/s`).
 
 ### Correctness & Determinism Verification
 - **Within-runner determinism (all 3 trials)**: `3000/3000` (`100.00%`) identical SHA-256 receipt hashes.

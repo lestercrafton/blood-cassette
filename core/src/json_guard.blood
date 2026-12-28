@@ -13,33 +13,263 @@ priv fn map_json_bad(b: std.json.Bad, src: [u8]) -> CassetteError {
     }
 }
 
-priv fn check_single_doc(raw: [u8]) fails { CassetteError } {
-    if raw.len() == 0u64 {
-        fail .InvalidJson { detail: "empty JSON input", offset: 0u64 }
+priv fn decode_utf8_cp(b: [u8], pos: u64) -> (u32, u64) {
+    let b0 = b[pos].to_u32()
+    if b0 < 128u32 {
+        return (b0, pos + 1u64)
     }
-    let probe = std.json.Cursor.new(raw)
-    let has_doc = match try {
-        probe.next_doc()?
-    } catch {
-        b => {
-            fail map_json_bad(b, raw)
+    if b0 < 224u32 && pos + 1u64 < b.len() {
+        let b1 = b[pos + 1u64].to_u32()
+        let cp = ((b0 & 31u32) << 6u32) | (b1 & 63u32)
+        return (cp, pos + 2u64)
+    }
+    if b0 < 240u32 && pos + 2u64 < b.len() {
+        let b1 = b[pos + 1u64].to_u32()
+        let b2 = b[pos + 2u64].to_u32()
+        let cp = ((b0 & 15u32) << 12u32) | ((b1 & 63u32) << 6u32) | (b2 & 63u32)
+        return (cp, pos + 3u64)
+    }
+    if pos + 3u64 < b.len() {
+        let b1 = b[pos + 1u64].to_u32()
+        let b2 = b[pos + 2u64].to_u32()
+        let b3 = b[pos + 3u64].to_u32()
+        let cp = ((b0 & 7u32) << 18u32) | ((b1 & 63u32) << 12u32) | ((b2 & 63u32) << 6u32) | (b3 & 63u32)
+        return (cp, pos + 4u64)
+    }
+    (b0, pos + 1u64)
+}
+
+priv fn utf16_sort_key(cp: u32) -> u32 {
+    if cp >= 65536u32 {
+        55296u32 + ((cp - 65536u32) >> 10u32)
+    } else {
+        cp
+    }
+}
+
+// RFC 8785 §3.2.3: compare JSON object keys by UTF-16 code-unit order without allocation.
+priv fn cmp_utf16_keys(a: str, b: str) -> std.Ordering {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let av = ab.view_of()
+    let bv = bb.view_of()
+    let la = av.len()
+    let lb = bv.len()
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    loop {
+        if ia >= la || ib >= lb {
+            return la.cmp(lb)
         }
-    } {
-        .Some(_) => true,
-        .None => false,
-    }
-    if !has_doc {
-        fail .InvalidJson { detail: "empty JSON document", offset: 0u64 }
-    }
-    if !probe.at_end() {
-        fail .InvalidJson {
-            detail: "trailing tokens after JSON document",
-            offset: probe.offset(),
+        let ba = av[ia]
+        let bb_byte = bv[ib]
+        if ba < 128u8 && bb_byte < 128u8 {
+            if ba != bb_byte {
+                return ba.cmp(bb_byte)
+            }
+            ia = ia + 1u64
+            ib = ib + 1u64
+        } else {
+            let (cpa, next_a) = decode_utf8_cp(av, ia)
+            let (cpb, next_b) = decode_utf8_cp(bv, ib)
+            if cpa != cpb {
+                let u1a = utf16_sort_key(cpa)
+                let u1b = utf16_sort_key(cpb)
+                if u1a != u1b {
+                    return u1a.cmp(u1b)
+                }
+                return cpa.cmp(cpb)
+            }
+            ia = next_a
+            ib = next_b
         }
     }
 }
 
-priv fn validate_cursor_recursive(cur: std.json.Cursor, src: [u8]) fails { CassetteError } {
+priv fn is_fast_jcs_int(raw_num: [u8]) -> bool {
+    let n = raw_num.len()
+    if n == 0u64 || n > 16u64 {
+        return false
+    }
+    let start: u64 = 0u64
+    if raw_num[0u64] == 45u8 {
+        if n == 1u64 || n == 2u64 && raw_num[1u64] == 48u8 {
+            return false
+        }
+        start = 1u64
+    }
+    let digits = n - start
+    if digits > 15u64 {
+        return false
+    }
+    for i in start..n {
+        let ch = raw_num[i]
+        if ch < 48u8 || ch > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_i64_decimal(v: i64, mut out: std.bytes.Bytes) {
+    if v == 0i64 {
+        out.push_byte(48u8)
+        return
+    }
+    let rem: u64 = if v < 0i64 { (0i64 - v).to_u64() } else { v.to_u64() }
+    let tmp = std.bytes.Bytes.with_capacity(20u64)
+    loop {
+        if rem == 0u64 {
+            break
+        }
+        let d = (rem % 10u64).to_u8() + 48u8
+        tmp.push_byte(d)
+        rem = rem / 10u64
+    }
+    let tv = tmp.view_of()
+    let len = tv.len()
+    for i in 0u64..len {
+        out.push_byte(tv[len - 1u64 - i])
+    }
+}
+
+// RFC 8785 §3.2.2.3 / ECMAScript §7.1.12.1 number serialization.
+priv fn push_jcs_number(mut cur: std.json.Cursor, src: [u8], mut out: std.bytes.Bytes) fails { CassetteError } {
+    let raw_num = try {
+        cur.raw()?
+    } catch {
+        b => {
+            fail map_json_bad(b, src)
+        }
+    }
+    if is_fast_jcs_int(raw_num) {
+        out.push_bytes(raw_num)
+        return
+    }
+    let f = try {
+        std.json.decode_bytes<f64>(raw_num)?
+    } catch {
+        b => {
+            fail map_json_bad(b, src)
+        }
+    }
+    if f != f || (f - f) != 0.0 {
+        fail .InvalidJson { detail: "non-finite JSON number", offset: cur.offset() }
+    }
+    if f == 0.0 {
+        out.push_byte(48u8)
+        return
+    }
+    if f < 0.0 {
+        out.push_byte(45u8)
+        f = 0.0 - f
+    }
+    let enc_str = std.json.encode(f)
+    let enc_b = std.bytes.of_str(enc_str)
+    let ev = enc_b.view_of()
+    let elen = ev.len()
+
+    let digits_buf = std.bytes.Bytes.with_capacity(24u64)
+    let seen_dot: bool = false
+    let frac_digits: i64 = 0i64
+    let exp_idx: u64 = elen
+    for i in 0u64..elen {
+        let ch = ev[i]
+        if ch == 101u8 || ch == 69u8 {
+            exp_idx = i
+            break
+        } else if ch == 46u8 {
+            seen_dot = true
+        } else if ch >= 48u8 && ch <= 57u8 {
+            digits_buf.push_byte(ch)
+            if seen_dot {
+                frac_digits = frac_digits + 1i64
+            }
+        }
+    }
+    let exp_val: i64 = 0i64
+    if exp_idx < elen {
+        let ei = exp_idx + 1u64
+        let neg_exp: bool = false
+        if ei < elen && ev[ei] == 45u8 {
+            neg_exp = true
+            ei = ei + 1u64
+        } else if ei < elen && ev[ei] == 43u8 {
+            ei = ei + 1u64
+        }
+        let mag: i64 = 0i64
+        for j in ei..elen {
+            let ch = ev[j]
+            if ch >= 48u8 && ch <= 57u8 {
+                mag = mag * 10i64 + (ch - 48u8).to_i64()
+            }
+        }
+        exp_val = if neg_exp { 0i64 - mag } else { mag }
+    }
+
+    let dv = digits_buf.view_of()
+    let dlen = dv.len()
+    let first: u64 = 0u64
+    loop {
+        if first >= dlen || dv[first] != 48u8 {
+            break
+        }
+        first = first + 1u64
+    }
+    if first >= dlen {
+        out.push_byte(48u8)
+        return
+    }
+    let last: u64 = dlen
+    loop {
+        if last <= first || dv[last - 1u64] != 48u8 {
+            break
+        }
+        last = last - 1u64
+    }
+    let trailing_zeros = (dlen - last).to_i64()
+    let k: i64 = (last - first).to_i64()
+    // value = digits * 10^(exp_val - frac_digits + trailing_zeros) = 0.digits * 10^n
+    let n: i64 = exp_val - frac_digits + trailing_zeros + k
+    let sig = dv[first..last]
+
+    if k <= n && n <= 21i64 {
+        out.push_bytes(sig)
+        let zcount = n - k
+        for _z in 0i64..zcount {
+            out.push_byte(48u8)
+        }
+    } else if 0i64 < n && n < k {
+        let nu = n.to_u64()
+        out.push_bytes(sig[0u64..nu])
+        out.push_byte(46u8)
+        out.push_bytes(sig[nu..sig.len()])
+    } else if -6i64 < n && n <= 0i64 {
+        out.push_str("0.")
+        let zcount = 0i64 - n
+        for _z in 0i64..zcount {
+            out.push_byte(48u8)
+        }
+        out.push_bytes(sig)
+    } else {
+        out.push_byte(sig[0u64])
+        if k > 1i64 {
+            out.push_byte(46u8)
+            out.push_bytes(sig[1u64..sig.len()])
+        }
+        out.push_byte(101u8)
+        let sci_exp = n - 1i64
+        if sci_exp >= 0i64 {
+            out.push_byte(43u8)
+            push_i64_decimal(sci_exp, mut out)
+        } else {
+            out.push_byte(45u8)
+            push_i64_decimal(0i64 - sci_exp, mut out)
+        }
+    }
+}
+
+priv fn validate_cursor_recursive(mut cur: std.json.Cursor, src: [u8]) fails { CassetteError } {
     let k = try {
         cur.kind()?
     } catch {
@@ -49,9 +279,8 @@ priv fn validate_cursor_recursive(cur: std.json.Cursor, src: [u8]) fails { Casse
     }
     match k {
         .Null | .Bool | .Number | .Str => {
-            let scalar = cur
             try {
-                scalar.skip_value()?
+                cur.skip_value()?
             } catch {
                 b => {
                     fail map_json_bad(b, src)
@@ -59,27 +288,28 @@ priv fn validate_cursor_recursive(cur: std.json.Cursor, src: [u8]) fails { Casse
             }
         },
         .Array => {
-            let arr = cur
             loop {
                 let elem_opt = try {
-                    arr.next_elem()?
+                    cur.next_elem()?
                 } catch {
                     b => {
                         fail map_json_bad(b, src)
                     }
                 }
                 match elem_opt {
-                    .Some(elem) => validate_cursor_recursive(elem, src)?,
+                    .Some(elem) => {
+                        let el = elem
+                        validate_cursor_recursive(mut el, src)?
+                    },
                     .None => break,
                 }
             }
         },
         .Object => {
-            let obj = cur
             let keys: Vec<str> = Vec.new()
             loop {
                 let field_opt = try {
-                    obj.next_field()?
+                    cur.next_field()?
                 } catch {
                     b => {
                         fail map_json_bad(b, src)
@@ -95,7 +325,8 @@ priv fn validate_cursor_recursive(cur: std.json.Cursor, src: [u8]) fails { Casse
                             }
                         }
                         keys.push(move key_s)
-                        validate_cursor_recursive(f.value, src)?
+                        let fv = f.value
+                        validate_cursor_recursive(mut fv, src)?
                     },
                     .None => break,
                 }
@@ -114,11 +345,20 @@ priv fn validate_cursor_recursive(cur: std.json.Cursor, src: [u8]) fails { Casse
 }
 
 pub fn validate_json_strict(raw: [u8]) fails { CassetteError } {
-    check_single_doc(raw)?
-    validate_cursor_recursive(std.json.Cursor.new(raw), raw)?
+    if raw.len() == 0u64 {
+        fail .InvalidJson { detail: "empty JSON input", offset: 0u64 }
+    }
+    let cur = std.json.Cursor.new(raw)
+    validate_cursor_recursive(mut cur, raw)?
+    if !cur.at_end() {
+        fail .InvalidJson {
+            detail: "trailing tokens after JSON document",
+            offset: cur.offset(),
+        }
+    }
 }
 
-priv fn canonicalize_cursor(cur: std.json.Cursor, src: [u8], mut out: std.bytes.Bytes) fails { CassetteError } {
+priv fn canonicalize_cursor(mut cur: std.json.Cursor, src: [u8], mut out: std.bytes.Bytes) fails { CassetteError } {
     let k = try {
         cur.kind()?
     } catch {
@@ -152,14 +392,7 @@ priv fn canonicalize_cursor(cur: std.json.Cursor, src: [u8], mut out: std.bytes.
             }
         },
         .Number => {
-            let raw_num = try {
-                cur.raw()?
-            } catch {
-                b => {
-                    fail map_json_bad(b, src)
-                }
-            }
-            out.push_bytes(raw_num)
+            push_jcs_number(mut cur, src, mut out)?
         },
         .Str => {
             let s = try {
@@ -173,11 +406,10 @@ priv fn canonicalize_cursor(cur: std.json.Cursor, src: [u8], mut out: std.bytes.
         },
         .Array => {
             out.push_byte(91u8)
-            let arr = cur
             let first: bool = true
             loop {
                 let elem_opt = try {
-                    arr.next_elem()?
+                    cur.next_elem()?
                 } catch {
                     b => {
                         fail map_json_bad(b, src)
@@ -189,7 +421,8 @@ priv fn canonicalize_cursor(cur: std.json.Cursor, src: [u8], mut out: std.bytes.
                             out.push_byte(44u8)
                         }
                         first = false
-                        canonicalize_cursor(elem, src, mut out)?
+                        let el = elem
+                        canonicalize_cursor(mut el, src, mut out)?
                     },
                     .None => break,
                 }
@@ -197,12 +430,11 @@ priv fn canonicalize_cursor(cur: std.json.Cursor, src: [u8], mut out: std.bytes.
             out.push_byte(93u8)
         },
         .Object => {
-            let obj = cur
             let entries: Vec<CanonEntry> = Vec.new()
             let val_buf = std.bytes.Bytes.new()
             loop {
                 let field_opt = try {
-                    obj.next_field()?
+                    cur.next_field()?
                 } catch {
                     b => {
                         fail map_json_bad(b, src)
@@ -218,14 +450,15 @@ priv fn canonicalize_cursor(cur: std.json.Cursor, src: [u8], mut out: std.bytes.
                             }
                         }
                         let start = val_buf.len()
-                        canonicalize_cursor(f.value, src, mut val_buf)?
+                        let fv = f.value
+                        canonicalize_cursor(mut fv, src, mut val_buf)?
                         let end = val_buf.len()
                         entries.push(CanonEntry { key: move key_s, start: start, end: end })
                     },
                     .None => break,
                 }
             }
-            entries.sort_by { a, b => a.key.cmp(b.key) }
+            entries.sort_by { a, b => cmp_utf16_keys(a.key, b.key) }
             let n = entries.len()
             for i in 1u64..n {
                 if entries[i].key == entries[i - 1u64].key {
@@ -250,15 +483,33 @@ priv fn canonicalize_cursor(cur: std.json.Cursor, src: [u8], mut out: std.bytes.
 }
 
 pub fn canonicalize_json_into(raw: [u8], mut out: std.bytes.Bytes) fails { CassetteError } {
-    check_single_doc(raw)?
+    if raw.len() == 0u64 {
+        fail .InvalidJson { detail: "empty JSON input", offset: 0u64 }
+    }
     out.clear()
-    canonicalize_cursor(std.json.Cursor.new(raw), raw, mut out)?
+    let cur = std.json.Cursor.new(raw)
+    canonicalize_cursor(mut cur, raw, mut out)?
+    if !cur.at_end() {
+        fail .InvalidJson {
+            detail: "trailing tokens after JSON document",
+            offset: cur.offset(),
+        }
+    }
 }
 
 pub fn canonicalize_json_bytes(raw: [u8]) -> str fails { CassetteError } {
-    check_single_doc(raw)?
+    if raw.len() == 0u64 {
+        fail .InvalidJson { detail: "empty JSON input", offset: 0u64 }
+    }
     let out = std.bytes.Bytes.with_capacity(raw.len())
-    canonicalize_cursor(std.json.Cursor.new(raw), raw, mut out)?
+    let cur = std.json.Cursor.new(raw)
+    canonicalize_cursor(mut cur, raw, mut out)?
+    if !cur.at_end() {
+        fail .InvalidJson {
+            detail: "trailing tokens after JSON document",
+            offset: cur.offset(),
+        }
+    }
     try {
         out.to_str()?
     } catch {

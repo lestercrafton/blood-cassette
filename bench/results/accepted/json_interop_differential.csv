@@ -1,0 +1,11 @@
+case_id,description,blood_json_guard,blood_stock_decode,blood_cassette_skill,mcp_stdio,python_stdlib,node_v8
+dup_key_diff_vals,Duplicate key (different values),reject,reject,reject,reject,accept,accept
+dup_key_same_val,Duplicate key (same value),reject,reject,reject,reject,accept,accept
+dup_key_inline,"Duplicate key {""a"":1,""a"":2}",reject,reject,reject,reject,accept,accept
+dup_key_unicode_escape,"Unicode-escaped dup key {""\u0061"":1,""a"":2}",reject,reject,reject,reject,accept,accept
+const_nan,Non-RFC-8259 NaN,reject,reject,reject,reject,accept,reject
+const_inf,Non-RFC-8259 Infinity,reject,reject,reject,reject,accept,reject
+const_neg_inf,Non-RFC-8259 -Infinity,reject,reject,reject,reject,accept,reject
+trailing_tokens,Trailing JSON document,reject,reject,reject,reject,reject,reject
+deep_nesting_dos,100k nested arrays DoS,reject,reject,reject,reject,reject,reject
+unknown_field_smuggling,Unknown field on Cassette (smuggled_path),reject,accept,reject,reject,accept,accept

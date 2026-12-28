@@ -1,0 +1,68 @@
+{
+  "hardware": "Apple M3 Max",
+  "cpus": 16,
+  "memory_gib": 48.0,
+  "os": "macOS 15.8.2 (24H232)",
+  "runtimes": {
+    "blood": "blood 0.0.21 (#6a1e4800, store vintage #84dcf744)",
+    "python": "Python 3.13.1",
+    "node": "Node.js v25.4.0"
+  },
+  "upstreams": {
+    "json_testsuite": {
+      "repo": "https://github.com/nst/JSONTestSuite",
+      "commit": "1ef36fa01286",
+      "license": "MIT",
+      "archive_url": "https://codeload.github.com/nst/JSONTestSuite/tar.gz/1ef36fa01286"
+    },
+    "rfc8785_jcs": {
+      "repo": "https://github.com/cyberphone/json-canonicalization",
+      "commit": "32a48195b9b2",
+      "license": "Apache-2.0",
+      "archive_url": "https://codeload.github.com/cyberphone/json-canonicalization/tar.gz/32a48195b9b2"
+    },
+    "tau_bench": {
+      "repo": "https://github.com/sierra-research/tau-bench",
+      "commit": "59a200c6d575",
+      "license": "MIT",
+      "archive_url": "https://codeload.github.com/sierra-research/tau-bench/tar.gz/59a200c6d575"
+    },
+    "nativejson_twitter": {
+      "repo": "https://github.com/miloyip/nativejson-benchmark",
+      "commit": "478d5727c2a4",
+      "license": "MIT",
+      "raw_url": "https://raw.githubusercontent.com/miloyip/nativejson-benchmark/478d5727c2a4/data/twitter.json"
+    }
+  },
+  "suites": {
+    "json_testsuite": {
+      "parsing_count": 318,
+      "transform_count": 22,
+      "diff_count": 10
+    },
+    "rfc8785_jcs": {
+      "vector_count": 6,
+      "es6_numbers_total": 22,
+      "es6_numbers_blood_match": 22,
+      "es6_numbers_skill_match": 22
+    },
+    "tau_bench": {
+      "airline_tasks": 50,
+      "retail_tasks": 115,
+      "total_tasks": 165,
+      "total_actions": 740,
+      "zero_action_tasks": 9,
+      "correctness_cases": 1725,
+      "session_traces_per_trial": 945,
+      "oneshot_traces_per_trial": 165,
+      "mcp_tau_bench_passed": 15,
+      "mcp_tau_bench_total": 15
+    },
+    "twitter_json": {
+      "payload_bytes": 631514,
+      "trials": 3,
+      "iters_per_trial": 50,
+      "warmup": 5
+    }
+  }
+}

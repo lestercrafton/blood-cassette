@@ -1,0 +1,13 @@
+vector,implementation,parse_ok,idempotent,rfc8785_exact_match,divergence_reason,got_bytes_len,expected_bytes_len
+arrays.json,blood_json_guard,true,true,true,exact_match,32,32
+arrays.json,blood_cassette_skill,true,true,true,exact_match,32,32
+french.json,blood_json_guard,true,true,true,exact_match,130,130
+french.json,blood_cassette_skill,true,true,true,exact_match,130,130
+structures.json,blood_json_guard,true,true,true,exact_match,98,98
+structures.json,blood_cassette_skill,true,true,true,exact_match,98,98
+unicode.json,blood_json_guard,true,true,true,exact_match,30,30
+unicode.json,blood_cassette_skill,true,true,true,exact_match,30,30
+values.json,blood_json_guard,true,true,true,exact_match,118,118
+values.json,blood_cassette_skill,true,true,true,exact_match,118,118
+weird.json,blood_json_guard,true,true,true,exact_match,214,214
+weird.json,blood_cassette_skill,true,true,true,exact_match,214,214

@@ -36,6 +36,14 @@ Required invariants:
 
 The script returns `PASS`, `FAULT`, or `FAIL` with `diffs`, `fault_classes`, `consumed_steps`, `expected_steps`, and `next_action`. For `FAULT` or `FAIL`, do not silently retry or drop steps; inspect the reported step index, `call_id`, and diff/fault class before re-running. No external tool calls or network requests are authorized by this skill.
 
+## Verified Against Accepted Benchmarks (`v0.2.0`)
+
+Unlike ad-hoc `json.loads` checks (which silently accept duplicate keys, `NaN`/`Infinity`, and unknown fields), `scripts/cassette_verify.py` is audited offline against permissive-license public suites (`bench/recount_accepted.py` in the `blood-cassette` repo):
+
+- **`nst/JSONTestSuite` (`1ef36fa01286`, MIT, 318 parsing + 22 transform)**: **`340/340` (`100.00%`)** decision parity with Blood `core.validate_json_strict` and `mcp_stdio.py` (`93/95` `y_*` accepted, rejecting only the 2 duplicate-key fixtures by design; **`188/188` `n_*` rejected**; `20/15` `i_*` incl. 128-level nesting depth limit; `16/6` `transform`; **`0` crashes**). Stock Python `json.loads` accepted `n_number_NaN.json`, `n_number_infinity.json`, `n_number_minus_infinity.json`, and all duplicate-key cases; stock Node `JSON.parse` accepted all duplicate-key cases.
+- **`sierra-research/tau-bench` (`59a200c6d575`, MIT, 50 airline + 115 retail = 165 tasks, 740 actions, 9 zero-action)**: `0/165` (`0.00%`) clean false rejects, `156/156` (100%) catch on all 5 fault classes and all 5 drift classes, and **`1,725/1,725` (`100.00%`) verdict parity** with the compiled Blood `0.0.21` binary (`args`/`response` paired with deterministic synthetic mock responses).
+- **RFC 8785 (JCS) (`cyberphone/json-canonicalization` @ `32a48195b9b2`, Apache-2.0)**: **`6/6` parsed, `6/6` idempotent, `6/6` byte-exact** (`arrays`, `french`, `structures`, `unicode`, `values`, `weird`) plus **`22/22` ES6 boundary floats** matching Node/V8 `JSON.stringify` (UTF-16 code-unit key order, ECMAScript numbers, raw UTF-8).
+
 ## Scope
 
 This offline skill mirrors the `blood-cassette/v1` verification contract in pure Python 3.10+ stdlib so any agent or CI environment can validate traces safely under `python3 -I`. It is not the compiled Blood `0.0.21` binary, does not prove remote provider authenticity, and does not execute live agent tools.

@@ -88,7 +88,8 @@ function requireBool(val, fieldName) {
   return val;
 }
 
-// Strict duplicate-key check over RFC 8259 JSON text (JSON.parse rejects NaN/Infinity/trailing).
+// Strict duplicate-key + 128-level depth check over RFC 8259 JSON text (JSON.parse rejects NaN/Infinity/trailing).
+const MAX_JSON_DEPTH = 128;
 function checkNoDuplicateKeys(text) {
   const n = text.length;
   let i = 0;
@@ -123,12 +124,13 @@ function checkNoDuplicateKeys(text) {
     throw new ValidationError("unterminated JSON string");
   }
 
-  function scanValue() {
+  function scanValue(depth) {
     skipWs();
     if (i >= n) throw new ValidationError("unexpected end of JSON");
     const c = text.charCodeAt(i);
     if (c === 123) {
       // '{'
+      if (depth + 1 > MAX_JSON_DEPTH) throw new ValidationError("JSON nesting depth limit (128) exceeded");
       i++;
       skipWs();
       const seen = new Set();
@@ -145,7 +147,7 @@ function checkNoDuplicateKeys(text) {
         skipWs();
         if (text.charCodeAt(i) !== 58) throw new ValidationError("expected ':'");
         i++;
-        scanValue();
+        scanValue(depth + 1);
         skipWs();
         if (text.charCodeAt(i) === 44) {
           i++;
@@ -159,6 +161,7 @@ function checkNoDuplicateKeys(text) {
       throw new ValidationError("unterminated JSON object");
     } else if (c === 91) {
       // '['
+      if (depth + 1 > MAX_JSON_DEPTH) throw new ValidationError("JSON nesting depth limit (128) exceeded");
       i++;
       skipWs();
       if (i < n && text.charCodeAt(i) === 93) {
@@ -166,7 +169,7 @@ function checkNoDuplicateKeys(text) {
         return;
       }
       while (i < n) {
-        scanValue();
+        scanValue(depth + 1);
         skipWs();
         if (text.charCodeAt(i) === 44) {
           i++;
@@ -199,7 +202,7 @@ function checkNoDuplicateKeys(text) {
     }
   }
 
-  scanValue();
+  scanValue(0);
   skipWs();
   if (i !== n) throw new ValidationError("trailing tokens after JSON document");
 }

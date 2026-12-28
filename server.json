@@ -3,7 +3,7 @@
   "name": "io.github.lestercrafton/blood-cassette",
   "title": "Blood Cassette",
   "description": "Deterministic AI agent eval, cassette replay, and 5-class fault-injection MCP server in Blood.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "repository": {
     "url": "https://github.com/lestercrafton/blood-cassette",
     "source": "github"

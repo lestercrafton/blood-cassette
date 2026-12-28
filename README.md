@@ -40,8 +40,10 @@ make test-props   # blood test --seeds 256 (VM and --release)
 make negative     # 6 negative compiler fixtures (linear_not_consumed, use_after_move, service_wiring, ...)
 make build        # blood build cli.main --release --opt 3 -o cli/blood-cassette
 make wasm-check   # checks wasm-ld availability and documents skip status
-make recount      # offline verification of bench/results/*.csv
-make agensi-test  # offline Agensi skill demo + example/verify round-trip
+make recount           # offline verification of bench/results/*.csv (500 synthetic traces)
+make recount-accepted  # offline verification of bench/results/accepted/*.csv (4 external suites)
+make bench-accepted    # re-run JSONTestSuite, RFC 8785 JCS, tau-bench, twitter.json
+make agensi-test       # offline Agensi skill demo + example/verify round-trip
 ```
 
 ### CLI Usage (`cli/blood-cassette`)
@@ -88,7 +90,7 @@ Editor plugin configuration for Antigravity lives under `antigravity/blood-casse
 
 ### Agensi Companion Skill (`agensi/`)
 
-The offline companion bundle `agensi/blood-cassette-skill-v0.1.0.zip` contains `blood-cassette-check/SKILL.md` and `blood-cassette-check/scripts/cassette_verify.py`:
+The offline companion bundle `agensi/blood-cassette-skill-v0.2.0.zip` contains `blood-cassette-check/SKILL.md` and `blood-cassette-check/scripts/cassette_verify.py`:
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -I agensi/blood-cassette-check/scripts/cassette_verify.py demo
@@ -106,7 +108,7 @@ blood-cassette/
 ├── core/                           # caps: [] — pure schema, strict Cursor JSON guard, linear replay, 5-class faults
 ├── cli/                            # caps: [.Stdio, .Env] — bounded stdin/stdout CLI & --session loop
 ├── negative/                       # 6 compile-time bypass fixtures verified by bench/verify_negative.py
-├── bench/                          # 500-trace generator, Python/Node baselines, trials, recount.py, optimization_notes.md
+├── bench/                          # 500-trace suite, 4 accepted external suites, recount scripts, notes
 ├── mcp_stdio.py                    # python3 -I stdio MCP bridge over persistent cli/blood-cassette --session
 ├── server.json                     # Official MCP Registry manifest (<100 char description)
 ├── antigravity/blood-cassette/     # Plugin metadata & MCP config
@@ -168,12 +170,12 @@ Workload: 500 synthetic traces (`bench/fixtures/traces_500.jsonl`, 2,015,933 byt
 
 | Runner | Med-of-Med (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Throughput/s | Cassette B (avg) |
 |---|---:|---:|---:|---:|---:|---:|
-| `blood_session` | `0.0376` | `0.0376` | `0.0549` | `0.0597` | `21428.5` | `1863.5` |
-| `blood_oneshot` | `1.9556` | `1.9556` | `2.4875` | `2.7685` | `478.0` | `1863.5` |
-| `node_session` | `0.0972` | `0.0972` | `0.1584` | `0.2380` | `8913.3` | `1863.5` |
-| `node_oneshot` | `57.8248` | `57.8248` | `63.3243` | `68.0170` | `16.9` | `1863.5` |
-| `python_session` | `0.1327` | `0.1327` | `0.2070` | `0.2277` | `6910.9` | `1863.5` |
-| `python_oneshot` | `22.6786` | `22.6786` | `25.0939` | `26.8330` | `43.5` | `1863.5` |
+| `blood_session` | `0.0380` | `0.0380` | `0.0552` | `0.0611` | `21297.0` | `1863.5` |
+| `blood_oneshot` | `2.3854` | `2.3854` | `3.1954` | `3.4891` | `393.0` | `1863.5` |
+| `node_session` | `0.0995` | `0.0995` | `0.1704` | `0.2301` | `8482.4` | `1863.5` |
+| `node_oneshot` | `61.2421` | `61.2421` | `66.2869` | `91.2487` | `15.9` | `1863.5` |
+| `python_session` | `0.2758` | `0.2758` | `0.4380` | `0.4654` | `3389.9` | `1863.5` |
+| `python_oneshot` | `25.5381` | `25.5381` | `28.6014` | `29.5248` | `38.6` | `1863.5` |
 
 - **Within-runner determinism (all 3 trials)**: `3000/3000` (`100.00%`) identical SHA-256 receipt hashes.
 - **Cross-runtime receipt parity (`Blood == Python == Node`)**: `500/500` (`100.00%`) identical SHA-256 receipt hashes.
@@ -182,9 +184,36 @@ Workload: 500 synthetic traces (`bench/fixtures/traces_500.jsonl`, 2,015,933 byt
 
 ---
 
+## Accepted External Benchmarks & Why Use `blood-cassette`
+
+Full report, pinned commits, and per-vector breakdowns: [`bench/accepted_benchmarks.md`](bench/accepted_benchmarks.md). Audit offline via `make recount-accepted` (`python3 -I bench/recount_accepted.py`).
+
+### Why Use These Patterns Instead of Stock Defaults?
+
+| Guarantee | `blood-cassette` | Stock Blood `std.json.decode_bytes<T>` | Stock Python `json.loads` | Stock Node `JSON.parse` |
+|---|---|---|---|---|
+| **Compile-time step accounting (`linear.blood`)** | Yes (6 negative fixtures in `negative/*.txt`) | No | No | No |
+| **Unknown field rejection (anti-smuggling)** | **Reject** (`u64` bitmask cursor guard) | **Accept** (`smuggled_path` ignored) | **Accept** | **Accept** |
+| **Duplicate keys (incl. `\u0061` vs `a`)** | **Reject** | **Reject** | **Accept** (last-wins) | **Accept** (last-wins) |
+| **`NaN` / `Infinity` / `-Infinity`** | **Reject** | **Reject** | **Accept** (3 `n_*` failures) | **Reject** |
+| **RFC 8785 (JCS) canonicalization** | **`6/6` official + `22/22` ES6 floats** | N/A | Manual | Manual |
+| **Capability containment** | `core/`: `caps: []`; `cli/`: `caps: [.Stdio, .Env]` | Caller-dependent | Ambient FS/Net/Exec | Ambient FS/Net/Exec |
+
+### Summary Across 4 Accepted Permissive-License Suites (`v0.2.0`)
+
+| Benchmark (Pinned Commit, License) | Key Verified Result |
+|---|---|
+| **`nst/JSONTestSuite`** (`1ef36fa01286`, MIT; 318 parsing + 22 transform) | **`340/340` (`100.00%`)** decision parity across `blood_json_guard`, `cassette_verify.py`, and `mcp_stdio.py`: **`93/95` `y_*`** (rejects only 2 duplicate-key fixtures by design), **`188/188` `n_*` rejected**, `20/15` `i_*`, `16/6` `transform`, **`0` crashes**. Stock Python accepted `3` `n_*` constants (`NaN`, `Infinity`, `-Infinity`); Python/Node accepted duplicate keys and `smuggled_path`; stock Blood `std.json.decode_bytes<Cassette>` accepted `smuggled_path`. |
+| **RFC 8785 JCS** (`cyberphone/json-canonicalization` @ `32a48195b9b2`, Apache-2.0; 6 vectors + 22 ES6 floats) | **`blood_json_guard` & `cassette_verify.py`**: **`6/6` parsed, `6/6` idempotent, `6/6` byte-exact RFC 8785** (`arrays`, `french`, `structures`, `unicode`, `values`, `weird`) + **`22/22` ES6 boundary floats** matching Node/V8 `JSON.stringify`. |
+| **`sierra-research/tau-bench`** (`59a200c6d575`, MIT; 50 airline + 115 retail = **165 tasks**, 740 actions, 9 zero-action) | **`0/165` (`0.00%`) clean false rejects**, **`156/156` (100%)** on all 5 fault & 5 drift classes, **`1,725/1,725` (`100.00%`)** verdict parity (`Blood==Py==Node==Skill`) & SHA-256 receipt parity (`Blood==Py==Node`), **`15/15`** `mcp_stdio.py` checks. 3-trial `--session`: **`blood_session` `0.0285 ms` med (`29,163.7/s`)** vs `node_session` `0.0631 ms` (`13,662.6/s`) and `python_session` `0.1684 ms` (`5,419.6/s`). |
+| **`nativejson-benchmark` `twitter.json`** (`478d5727c2a4`, MIT; **631,514 B**, 3×50 iters) | Single-pass strict validation: **`blood_validate` `1.6182 ms` (`372.2 MB/s`)** vs `python_strict_validate` `3.6353 ms` (`165.7 MB/s`); non-strict `node_parse_nonstrict` `0.8033 ms` (`749.7 MB/s`). RFC 8785 canonicalization: **`blood_canonicalize` `3.1707 ms` (`189.9 MB/s`)** — **5.98× faster** than strict RFC 8785 Python (`18.9690 ms`, `31.7 MB/s`) and virtually tied with non-strict Node (`3.1656 ms`, `190.2 MB/s`). `0` idempotency failures. |
+
+---
+
 ## What This Does Not Prove (Limitations)
 
-- **Synthetic workloads only**: The 500-trace benchmark (`bench/fixtures/traces_500.jsonl`, including `latchscribe_synthetic_handoff_000`) is deterministically generated. It does not measure live production agent traffic or real-world LLM latency.
+- **Synthetic workloads & mock tool responses**: The 500-trace benchmark (`bench/fixtures/traces_500.jsonl`, including `latchscribe_synthetic_handoff_000`) is deterministically generated. The `τ-bench` benchmark replays authentic ground-truth task `Action(name, kwargs)` sequences paired with deterministic synthetic mock responses (`{"ok":true,"action":name,"step":i}`). Neither benchmark measures live production agent traffic or real-world LLM latency.
+- **RFC 8785 test scope (no cryptographic signing)**: Both `blood_json_guard` and `cassette_verify.py` match `6/6` official RFC 8785 JCS vectors and `22/22` ES6 boundary floats vs V8, but `es6testfile100m.txt.gz` (100M random floats) was not run locally and `blood-cassette` does not perform cryptographic signing or attestation.
 - **Offline trace verification vs. live nondeterminism**: `blood-cassette` checks supplied cassette and observed JSON traces deterministically; it does not execute live tools, sandbox external agent processes, or eliminate nondeterminism in remote LLM/HTTP providers.
 - **Compiler vintage**: Tested and compiled on `blood 0.0.21 (#6a1e4800, store vintage #84dcf744)` using `0.0.25`-compatible idioms. It has not been compiled against an unreleased `0.0.25` Blood compiler/runtime.
 - **No cryptographic authenticity**: `blood-cassette` verifies structural, ordering, canonical JSON, and fault-classification invariants over supplied inputs. It does not verify TLS certificates, signatures, JWTs, or remote provider attestation (Blood's unaudited `std.crypto`, `pkg/tls`, and `pkg/jwt` are intentionally unused).

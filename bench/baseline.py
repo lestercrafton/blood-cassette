@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 from typing import Any
 
 SCHEMA_VERSION = "blood-cassette/v1"
 MAX_INPUT_BYTES = 1048576
+MAX_JSON_DEPTH = 128
 DEFAULT_TIMEOUT_MS = 30000
 U64_MAX = 18446744073709551615
 
@@ -72,11 +74,31 @@ def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def _check_json_depth(root: Any, max_depth: int = MAX_JSON_DEPTH) -> None:
+    stack: list[tuple[Any, int]] = [(root, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                raise ValidationError(f"JSON nesting depth limit ({max_depth}) exceeded")
+            for val in node.values():
+                if isinstance(val, (dict, list)):
+                    stack.append((val, next_depth))
+        elif isinstance(node, list):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                raise ValidationError(f"JSON nesting depth limit ({max_depth}) exceeded")
+            for val in node:
+                if isinstance(val, (dict, list)):
+                    stack.append((val, next_depth))
+
+
 def parse_json_strict(text: str) -> Any:
     if not text or not text.strip():
         raise ValidationError("empty JSON input")
     try:
-        return json.loads(
+        parsed = json.loads(
             text,
             parse_constant=_reject_constant,
             object_pairs_hook=_reject_dup_keys,
@@ -85,11 +107,76 @@ def parse_json_strict(text: str) -> Any:
         raise
     except json.JSONDecodeError as exc:
         raise ValidationError(f"invalid JSON: {exc.msg}") from exc
+    _check_json_depth(parsed, MAX_JSON_DEPTH)
+    return parsed
+
+
+def _format_jcs_number(val: int | float) -> str:
+    if type(val) is int:
+        if -9007199254740991 <= val <= 9007199254740991:
+            return str(val)
+        f = float(val)
+    else:
+        f = val
+    if not math.isfinite(f):
+        raise ValidationError("non-finite JSON number")
+    if f == 0.0:
+        return "0"
+    sign = "-" if f < 0.0 else ""
+    af = -f if f < 0.0 else f
+    s = repr(af)
+    if "e" in s or "E" in s:
+        mant, exp_str = s.lower().split("e", 1)
+        exp_val = int(exp_str)
+    else:
+        mant = s
+        exp_val = 0
+    if "." in mant:
+        int_part, frac_part = mant.split(".", 1)
+        digits = (int_part + frac_part).lstrip("0")
+        frac_len = len(frac_part)
+    else:
+        digits = mant.lstrip("0")
+        frac_len = 0
+    digits_stripped = digits.rstrip("0")
+    trailing_zeros = len(digits) - len(digits_stripped)
+    if not digits_stripped:
+        return "0"
+    k = len(digits_stripped)
+    n = exp_val - frac_len + trailing_zeros + k
+    if k <= n <= 21:
+        return sign + digits_stripped + ("0" * (n - k))
+    if 0 < n < k:
+        return sign + digits_stripped[:n] + "." + digits_stripped[n:]
+    if -6 < n <= 0:
+        return sign + "0." + ("0" * (-n)) + digits_stripped
+    sci_exp = n - 1
+    exp_fmt = f"+{sci_exp}" if sci_exp >= 0 else str(sci_exp)
+    if k == 1:
+        return f"{sign}{digits_stripped}e{exp_fmt}"
+    return f"{sign}{digits_stripped[0]}.{digits_stripped[1:]}e{exp_fmt}"
+
+
+def _canonical_jcs(obj: Any) -> str:
+    if obj is None:
+        return "null"
+    if type(obj) is bool:
+        return "true" if obj else "false"
+    if type(obj) is int or type(obj) is float:
+        return _format_jcs_number(obj)
+    if type(obj) is str:
+        return json.dumps(obj, ensure_ascii=False)
+    if type(obj) is list:
+        return "[" + ",".join(_canonical_jcs(x) for x in obj) + "]"
+    if type(obj) is dict:
+        keys = sorted(obj.keys(), key=lambda s: s.encode("utf-16-be"))
+        return "{" + ",".join(f"{json.dumps(k, ensure_ascii=False)}:{_canonical_jcs(obj[k])}" for k in keys) + "}"
+    raise ValidationError(f"unsupported JSON value type: {type(obj).__name__}")
 
 
 def canonicalize_json_str(text: str) -> str:
     val = parse_json_strict(text)
-    return json.dumps(val, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return _canonical_jcs(val)
 
 
 def _check_fault_kind(val: Any) -> None:

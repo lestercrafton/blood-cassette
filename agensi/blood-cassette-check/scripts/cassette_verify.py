@@ -11,9 +11,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 SCHEMA_VERSION = "blood-cassette/v1"
 MAX_INPUT_BYTES = 1_048_576
+MAX_JSON_DEPTH = 128
 U64_MAX = (1 << 64) - 1
 
 ALLOWED_STATUSES = frozenset({
@@ -72,20 +73,105 @@ def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return out
 
 
+def _check_json_depth(root: object, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Iterative container nesting guard matching Blood std.json.Cursor (128 levels)."""
+    stack: list[tuple[object, int]] = [(root, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                raise ValueError(f"JSON nesting depth limit ({max_depth}) exceeded.")
+            for val in node.values():
+                if isinstance(val, (dict, list)):
+                    stack.append((val, next_depth))
+        elif isinstance(node, list):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                raise ValueError(f"JSON nesting depth limit ({max_depth}) exceeded.")
+            for val in node:
+                if isinstance(val, (dict, list)):
+                    stack.append((val, next_depth))
+
+
 def parse_strict_json(raw: str) -> object:
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("Empty JSON input.")
     if len(raw.encode("utf-8")) > MAX_INPUT_BYTES:
         raise ValueError(f"Input exceeds {MAX_INPUT_BYTES} bytes.")
-    return json.loads(
+    parsed = json.loads(
         raw,
         object_pairs_hook=_unique_keys,
         parse_constant=_reject_constant,
     )
+    _check_json_depth(parsed, MAX_JSON_DEPTH)
+    return parsed
+
+
+def format_jcs_number(val: int | float) -> str:
+    """RFC 8785 §3.2.2.3 / ECMAScript §7.1.12.1 number serialization."""
+    if type(val) is int:
+        if -9007199254740991 <= val <= 9007199254740991:
+            return str(val)
+        f = float(val)
+    else:
+        f = val
+    import math
+    if not math.isfinite(f):
+        raise ValueError("Non-finite JSON number rejected.")
+    if f == 0.0:
+        return "0"
+    sign = "-" if f < 0.0 else ""
+    af = -f if f < 0.0 else f
+    s = repr(af)
+    if "e" in s or "E" in s:
+        mant, exp_str = s.lower().split("e", 1)
+        exp_val = int(exp_str)
+    else:
+        mant = s
+        exp_val = 0
+    if "." in mant:
+        int_part, frac_part = mant.split(".", 1)
+        digits = (int_part + frac_part).lstrip("0")
+        frac_len = len(frac_part)
+    else:
+        digits = mant.lstrip("0")
+        frac_len = 0
+    digits_stripped = digits.rstrip("0")
+    trailing_zeros = len(digits) - len(digits_stripped)
+    if not digits_stripped:
+        return "0"
+    k = len(digits_stripped)
+    n = exp_val - frac_len + trailing_zeros + k
+    if k <= n <= 21:
+        return sign + digits_stripped + ("0" * (n - k))
+    if 0 < n < k:
+        return sign + digits_stripped[:n] + "." + digits_stripped[n:]
+    if -6 < n <= 0:
+        return sign + "0." + ("0" * (-n)) + digits_stripped
+    sci_exp = n - 1
+    exp_fmt = f"+{sci_exp}" if sci_exp >= 0 else str(sci_exp)
+    if k == 1:
+        return f"{sign}{digits_stripped}e{exp_fmt}"
+    return f"{sign}{digits_stripped[0]}.{digits_stripped[1:]}e{exp_fmt}"
 
 
 def canonical_json(obj: object) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    """RFC 8785 (JCS) canonical JSON: UTF-16 key order, ECMAScript numbers, raw UTF-8."""
+    if obj is None:
+        return "null"
+    if type(obj) is bool:
+        return "true" if obj else "false"
+    if type(obj) is int or type(obj) is float:
+        return format_jcs_number(obj)
+    if type(obj) is str:
+        return json.dumps(obj, ensure_ascii=False)
+    if type(obj) is list:
+        return "[" + ",".join(canonical_json(x) for x in obj) + "]"
+    if type(obj) is dict:
+        keys = sorted(obj.keys(), key=lambda s: s.encode("utf-16-be"))
+        return "{" + ",".join(f"{json.dumps(k, ensure_ascii=False)}:{canonical_json(obj[k])}" for k in keys) + "}"
+    raise ValueError(f"Unsupported JSON value type: {type(obj).__name__}")
 
 
 def canonicalize_json_str(raw: str) -> str:
@@ -631,6 +717,15 @@ def demo() -> dict[str, object]:
     check(
         "Duplicate JSON key inside observed args_json flagged as malformed_json",
         res_nested_dup["verdict"] == "FAULT" and "malformed_json" in res_nested_dup["fault_classes"],
+    )
+
+    check(
+        "Nesting depth 129 rejected (matching Blood 128-level limit)",
+        verify_raw(("[" * 129) + ("]" * 129))["rejected"] is True,
+    )
+    check(
+        "RFC 8785 JCS formats 56.0->56, -0.0->0, and sorts UTF-16 code units",
+        canonicalize_json_str('{"\\ufb33":56.0,"\\ud83d\\ude02":-0.0}') == '{"😂":0,"דּ":56}',
     )
 
     return {

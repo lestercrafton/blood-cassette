@@ -98,6 +98,27 @@ test "session_request accepts valid envelope with null optionals and rejects unk
     assert (try { validate_and_decode_session_request(std.bytes.of_str(bad_req).view_of())? }).is_err()
 }
 
+test "single-pass json_guard rejects trailing tokens on scalars arrays objects and whitespace" {
+    assert (try { validate_json_strict(std.bytes.of_str("42 43").view_of())? }).is_err()
+    assert (try { validate_json_strict(std.bytes.of_str("[1] [2]").view_of())? }).is_err()
+    assert (try { validate_json_strict(std.bytes.of_str("{\"a\":1} {\"b\":2}").view_of())? }).is_err()
+    assert (try { validate_json_strict(std.bytes.of_str("   \n\t").view_of())? }).is_err()
+    assert (try { canonicalize_json_str("42 43")? }).is_err()
+    assert (try { canonicalize_json_str("[1] [2]")? }).is_err()
+    assert (try { canonicalize_json_str("  {\"a\":1}  \n")? }).is_ok()
+}
+
+test "canonicalize_json_str matches RFC 8785 UTF-16 key order and ECMAScript numbers" {
+    let nums = "[56.0,-0.0,333333333.33333329,1E30,4.50,2e-3,0.000000000000000000000000001,1e20,1e21,1e-6,1e-7,9.999999999999997e-7,1.7976931348623157e+308,5e-324]"
+    let got_nums = canonicalize_json_str(nums)?
+    assert got_nums == "[56,0,333333333.3333333,1e+30,4.5,0.002,1e-27,100000000000000000000,1e+21,0.000001,1e-7,9.999999999999997e-7,1.7976931348623157e+308,5e-324]"
+
+    // U+1F602 (😂, UTF-16 high surrogate 0xD83D) MUST sort before U+FB33 (דּ, 0xFB33)
+    let utf16_obj = "{\"\\ufb33\":\"hebrew\",\"\\ud83d\\ude02\":\"smiley\"}"
+    let got_utf16 = canonicalize_json_str(utf16_obj)?
+    assert got_utf16 == "{\"😂\":\"smiley\",\"דּ\":\"hebrew\"}"
+}
+
 test "clean replay passes with zero diffs even when observed json formatting differs" {
     let c = sample_cassette()
     let obs = build_clean_observed(c)
