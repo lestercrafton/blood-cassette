@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security fixes apply to the current `blood-cassette` `0.1.x` release line and the `blood-cassette/v1` schema.
+Security fixes apply to the current `blood-cassette` `0.3.x` release line and the `blood-cassette/v1` schema.
 
 ## Trust Boundaries & Architecture
 
