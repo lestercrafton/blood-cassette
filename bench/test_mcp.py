@@ -409,7 +409,7 @@ def test_schema_violations_and_errors(client: McpClient) -> None:
                 "arguments": {
                     "cassette": cassette,
                     "observed": clean_obs,
-                    "path": "/Users/lestercrafton/.ssh/id_rsa",
+                    "path": "/nonexistent/test/.ssh/id_rsa",
                 },
             },
         ),
@@ -469,7 +469,7 @@ def test_schema_violations_and_errors(client: McpClient) -> None:
 
 
 def test_backend_unavailable_no_path_leak() -> None:
-    client = McpClient(extra_env={"BLOOD_CASSETTE_BIN": "/Users/lestercrafton/missing/blood-cassette"})
+    client = McpClient(extra_env={"BLOOD_CASSETTE_BIN": "/nonexistent/missing/blood-cassette"})
     try:
         cassette, clean_obs = make_sample_pair()
         resp = client.request(

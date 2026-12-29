@@ -11,7 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 SCHEMA_VERSION = "blood-cassette/v1"
 MAX_INPUT_BYTES = 1_048_576
 MAX_JSON_DEPTH = 128

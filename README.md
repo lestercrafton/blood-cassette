@@ -1,14 +1,14 @@
 # `blood-cassette`
 
-Deterministic AI agent eval, cassette replay, and 5-class fault-injection harness written in Anomaly's [Blood](https://github.com/anomalyco/blood) programming language (`v0.0.21` with `0.0.25`-compatible idioms), dual-licensed under **MIT OR Apache-2.0**.
+Deterministic AI agent eval, cassette replay, and 5-class fault-injection harness written in Anomaly's [Blood](https://github.com/anomalyco/blood) programming language (`v0.0.25`), dual-licensed under **MIT OR Apache-2.0**.
 
-> **Status**: Experimental / Pre-alpha (built on Blood `0.0.21`). Verified offline on `macOS 15.8.2` (`arm64`) with deterministic synthetic workloads.
+> **Status**: Experimental / Pre-alpha (`v0.3.0`, compiled and verified live on `blood 0.0.25 (store vintage #e480e909)`). Verified offline on `macOS 15.8.2` (`arm64`) with deterministic synthetic workloads.
 
 ---
 
 ## Compiler & Runtime Compatibility
 
-- **Verified Blood toolchain**: `blood 0.0.21 (#6a1e4800, store vintage #84dcf744)`
+- **Verified Blood toolchain**: `blood 0.0.25 (store vintage #e480e909)`
 - **Verified host runtimes**: `macOS 15.8.2 (24H232)` on Apple M3 Max (16 CPUs, 48.0 GiB RAM), `Python 3.13.1`, `Node.js v25.4.0`
 - **`0.0.25`-compatible idioms enforced across `core/` and `cli/`**:
   - Top-of-file `namespace` (`namespace core`, `namespace cli`) and explicit `pub`/`priv` visibility on all items and struct fields.
@@ -90,7 +90,7 @@ Editor plugin configuration for Antigravity lives under `antigravity/blood-casse
 
 ### Agensi Companion Skill (`agensi/`)
 
-The offline companion bundle `agensi/blood-cassette-skill-v0.2.0.zip` contains `blood-cassette-check/SKILL.md` and `blood-cassette-check/scripts/cassette_verify.py`:
+The offline companion bundle `agensi/blood-cassette-skill-v0.3.0.zip` contains `blood-cassette-check/SKILL.md` and `blood-cassette-check/scripts/cassette_verify.py`:
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -I agensi/blood-cassette-check/scripts/cassette_verify.py demo
@@ -104,7 +104,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -I agensi/blood-cassette-check/scripts/cassett
 
 ```text
 blood-cassette/
-├── workspace.blood                 # Toolchain "0.0.21", members ["core", "cli"]
+├── workspace.blood                 # Toolchain "0.0.25", members ["core", "cli"]
 ├── core/                           # caps: [] — pure schema, strict Cursor JSON guard, linear replay, 5-class faults
 ├── cli/                            # caps: [.Stdio, .Env] — bounded stdin/stdout CLI & --session loop
 ├── negative/                       # 6 compile-time bypass fixtures verified by bench/verify_negative.py
@@ -215,7 +215,7 @@ Full report, pinned commits, and per-vector breakdowns: [`bench/accepted_benchma
 - **Synthetic workloads & mock tool responses**: The 500-trace benchmark (`bench/fixtures/traces_500.jsonl`, including `latchscribe_synthetic_handoff_000`) is deterministically generated. The `τ-bench` benchmark replays authentic ground-truth task `Action(name, kwargs)` sequences paired with deterministic synthetic mock responses (`{"ok":true,"action":name,"step":i}`). Neither benchmark measures live production agent traffic or real-world LLM latency.
 - **RFC 8785 test scope (no cryptographic signing)**: Both `blood_json_guard` and `cassette_verify.py` match `6/6` official RFC 8785 JCS vectors and `22/22` ES6 boundary floats vs V8, but `es6testfile100m.txt.gz` (100M random floats) was not run locally and `blood-cassette` does not perform cryptographic signing or attestation.
 - **Offline trace verification vs. live nondeterminism**: `blood-cassette` checks supplied cassette and observed JSON traces deterministically; it does not execute live tools, sandbox external agent processes, or eliminate nondeterminism in remote LLM/HTTP providers.
-- **Compiler vintage**: Tested and compiled on `blood 0.0.21 (#6a1e4800, store vintage #84dcf744)` using `0.0.25`-compatible idioms. It has not been compiled against an unreleased `0.0.25` Blood compiler/runtime.
+- **Compiler vintage**: Compiled and verified live on `blood 0.0.25 (store vintage #e480e909)` (upstream `v0.0.26` is newer and not yet adopted). Historical `v0.2.0` throughput tables above were recorded on `blood 0.0.21`.
 - **No cryptographic authenticity**: `blood-cassette` verifies structural, ordering, canonical JSON, and fault-classification invariants over supplied inputs. It does not verify TLS certificates, signatures, JWTs, or remote provider attestation (Blood's unaudited `std.crypto`, `pkg/tls`, and `pkg/jwt` are intentionally unused).
 - **1 MiB input bound**: One-shot CLI requests, `--session` lines, and `mcp_stdio.py` JSON-RPC lines are capped at `1,048,576` bytes. Larger traces are rejected cleanly rather than buffered unboundedly.
 - **Wasm32 target skipped locally**: `wasm-ld` is absent on the test machine and `core/` exposes no `@export` FFI surface.

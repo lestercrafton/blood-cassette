@@ -35,7 +35,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CORE_DIR = REPO_ROOT / "core"
-BLOOD_BIN_DEFAULT = "/Users/lestercrafton/.blood/bin/blood"
+BLOOD_BIN_DEFAULT = os.path.expanduser("~/.blood/bin/blood")
 BLOOD_CLI_BIN = REPO_ROOT / "cli" / "blood-cassette"
 PY_BASELINE = REPO_ROOT / "bench" / "baseline.py"
 NODE_BASELINE = REPO_ROOT / "bench" / "baseline.mjs"

@@ -1,5 +1,6 @@
 ---
 name: blood-cassette-check
+version: 0.3.0
 description: Verify deterministic AI agent tool-call cassettes, enforce single-use step replay, and detect lost-ack, timeout, HTTP 429, malformed JSON, and duplicate responses offline without calling external providers.
 ---
 
@@ -46,4 +47,4 @@ Unlike ad-hoc `json.loads` checks (which silently accept duplicate keys, `NaN`/`
 
 ## Scope
 
-This offline skill mirrors the `blood-cassette/v1` verification contract in pure Python 3.10+ stdlib so any agent or CI environment can validate traces safely under `python3 -I`. It is not the compiled Blood `0.0.21` binary, does not prove remote provider authenticity, and does not execute live agent tools.
+This offline skill mirrors the `blood-cassette/v1` verification contract in pure Python 3.10+ stdlib so any agent or CI environment can validate traces safely under `python3 -I`. It is not the compiled Blood `0.0.25` binary, does not prove remote provider authenticity, and does not execute live agent tools.

@@ -14,7 +14,7 @@ import time
 from typing import Any
 
 SERVER_NAME = "blood-cassette"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
 MAX_LINE_BYTES = 1_048_576
 MAX_JSON_DEPTH = 128
 MAX_BACKEND_LINE_BYTES = 2_097_152

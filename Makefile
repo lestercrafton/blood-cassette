@@ -2,7 +2,7 @@ export BLOOD_TOOLCHAIN_AUTO := 0
 export BLOOD_OFFLINE := 1
 export PYTHONDONTWRITEBYTECODE := 1
 
-BLOOD ?= /Users/lestercrafton/.blood/bin/blood
+BLOOD ?= $(HOME)/.blood/bin/blood
 PYTHON ?= python3
 
 .PHONY: all verify check lint test test-props build negative wasm-check bench recount bench-accepted recount-accepted mcp-test agensi-test clean

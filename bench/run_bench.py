@@ -203,7 +203,7 @@ def collect_environment() -> dict[str, Any]:
     env["BLOOD_TOOLCHAIN_AUTO"] = "0"
     env["BLOOD_OFFLINE"] = "1"
     blood_ver = subprocess.run(
-        ["/Users/lestercrafton/.blood/bin/blood", "--version"],
+        [os.environ.get("BLOOD_BIN", os.path.expanduser("~/.blood/bin/blood")), "--version"],
         capture_output=True,
         text=True,
         env=env,

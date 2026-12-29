@@ -1,6 +1,6 @@
-# Ecosystem Listings & Submission Copy (`blood-cassette v0.2.0`)
+# Ecosystem Listings & Submission Copy (`blood-cassette v0.3.0`)
 
-> **Live GitHub submissions** are tracked directly on GitHub; **manual-login venues** (Official MCP Registry, Agensi, Discord, Show HN, Lobsters) are ready-to-paste below. All numbers match `python3 -I bench/recount.py` and `python3 -I bench/recount_accepted.py` on `blood 0.0.21 (#6a1e4800, store vintage #84dcf744)` (Apple M3 Max, macOS 15.8.2).
+> **Live GitHub submissions** are tracked directly on GitHub; **manual-login venues** (Official MCP Registry, Agensi, Discord, Show HN, Lobsters) are ready-to-paste below. Verified live on `blood 0.0.25 (store vintage #e480e909)`; historical `v0.2.0` throughput tables were recorded on `blood 0.0.21` (Apple M3 Max, macOS 15.8.2).
 
 ---
 
@@ -29,7 +29,7 @@
   "url": "https://github.com/lestercrafton/blood-cassette",
   "category": "Testing & AI Tooling",
   "license": "MIT OR Apache-2.0",
-  "blood_version": "0.0.21",
+  "blood_version": "0.0.25",
   "status": "pre-alpha",
   "tags": ["ai-agents", "cassette", "determinism", "fault-injection", "jcs", "linear-types", "mcp"]
 }
@@ -58,7 +58,7 @@
 - **Name**: `io.github.lestercrafton/blood-cassette`
 - **Title**: `Blood Cassette`
 - **Description (94 chars, `< 100` char limit)**: `Deterministic AI agent eval, cassette replay, and 5-class fault-injection MCP server in Blood.`
-- **Version**: `0.2.0`
+- **Version**: `0.3.0`
 - **Repository**: `https://github.com/lestercrafton/blood-cassette` (`source: "github"`)
 
 Steps:
@@ -68,7 +68,7 @@ Steps:
 
 ---
 
-## 7. Agensi Upload (`agensi/blood-cassette-skill-v0.2.0.zip` — Manual Upload)
+## 7. Agensi Upload (`agensi/blood-cassette-skill-v0.3.0.zip` — Manual Upload)
 
 **Title**: `blood-cassette-check` (`v0.2.0`)
 
