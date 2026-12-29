@@ -22,6 +22,7 @@ import importlib.util
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -340,8 +341,12 @@ def build_blood_probe(tmp_dir: Path, blood_bin: str) -> Path:
     for sf in sorted((CORE_DIR / "src").glob("*.blood")):
         shutil.copy2(sf, ws / "core" / "src" / sf.name)
 
+    workspace = (REPO_ROOT / "workspace.blood").read_text(encoding="utf-8")
+    pin = re.search(r'^\s*toolchain:\s*"(\d+\.\d+\.\d+)"', workspace, re.MULTILINE)
+    if not pin:
+        raise ValueError("Missing Blood toolchain pin in workspace.blood")
     (ws / "workspace.blood").write_text(
-        'Workspace {\n    toolchain: "0.0.21"\n    members: ["core", "probe"]\n}\n',
+        f'Workspace {{\n    toolchain: "{pin[1]}"\n    members: ["core", "probe"]\n}}\n',
         encoding="utf-8",
     )
     (ws / "probe" / "package.blood").write_text(
