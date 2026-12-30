@@ -1,5 +1,7 @@
 # `blood-cassette`
 
+[![BloodPkg](https://bloodpkg.org/badge/lestercrafton/blood-cassette.svg)](https://bloodpkg.org/pkg/lestercrafton/blood-cassette/)
+
 Deterministic AI agent eval, cassette replay, and 5-class fault-injection harness written in Anomaly's [Blood](https://github.com/anomalyco/blood) programming language (`v0.0.25`), dual-licensed under **MIT OR Apache-2.0**.
 
 > **Status**: Experimental / Pre-alpha (`v0.3.0`, compiled and verified live on `blood 0.0.25 (store vintage #e480e909)`). Verified offline on `macOS 15.8.2` (`arm64`) with deterministic synthetic workloads.
